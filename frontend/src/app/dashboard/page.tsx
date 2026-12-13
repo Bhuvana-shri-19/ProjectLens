@@ -26,11 +26,6 @@ import {
   Link2,
   Loader2,
   Check,
-  CircleCheck,
-  TriangleAlert,
-  Lightbulb,
-  MessageCircleQuestion,
-  RotateCcw,
   Menu,
   User,
   Lock,
@@ -42,6 +37,17 @@ import {
   X,
   Users,
 } from "lucide-react";
+import {
+  TARGET_ROLES,
+  EXPERIENCE_LEVELS,
+  AnalyzeResultData,
+  HistoryProjectRecord,
+} from "../../lib/evaluationTypes";
+import {
+  buildAnalyzeRequestBody,
+  normalizeHistoryCardState,
+} from "../../lib/evaluationHelpers";
+import { EvaluationReport } from "../../components/EvaluationReport";
 
 /**
  * Custom GitHub icon component since it's missing from the current lucide-react version.
@@ -450,8 +456,19 @@ function Topbar({
 /* ---------------------------------------------------------------------------
  * Stage 1 — Analyze form
  * ------------------------------------------------------------------------- */
-function AnalyzeForm({ onAnalyze }: { onAnalyze: (url: string) => void }) {
+function AnalyzeForm({
+  onAnalyze,
+}: {
+  onAnalyze: (input: {
+    githubUrl: string;
+    targetRole?: string;
+    experienceLevel?: string;
+  }) => void;
+}) {
   const [url, setUrl] = useState("");
+  const [targetRole, setTargetRole] = useState("");
+  const [experienceLevel, setExperienceLevel] = useState("");
+
   return (
     <section className="pl-fade-in">
       <div className="mb-8 text-center">
@@ -469,8 +486,8 @@ function AnalyzeForm({ onAnalyze }: { onAnalyze: (url: string) => void }) {
           Ready to analyze your <span className="pl-gradient-text">project?</span>
         </h1>
         <p className="mx-auto mt-3 max-w-xl text-sm opacity-70 md:text-base">
-          Paste a GitHub repository link and get instant, AI-powered evaluation across code quality,
-          architecture, documentation, and more.
+          Paste a GitHub repository link and get structured technical evaluation across the 10-dimension
+          methodology.
         </p>
       </div>
 
@@ -486,6 +503,55 @@ function AnalyzeForm({ onAnalyze }: { onAnalyze: (url: string) => void }) {
           />
         </div>
 
+        <div className="mb-5 grid gap-4 sm:grid-cols-2">
+          <div>
+            <label
+              htmlFor="target-role-select"
+              className="mb-1.5 block text-xs font-medium opacity-70"
+            >
+              Target Role <span className="opacity-60">(optional)</span>
+            </label>
+            <select
+              id="target-role-select"
+              value={targetRole}
+              onChange={(e) => setTargetRole(e.target.value)}
+              className="pl-input !pl-3"
+            >
+              <option value="" className="bg-[hsl(230_25%_10%)] text-white">
+                Auto-detect from repository
+              </option>
+              {TARGET_ROLES.map((role) => (
+                <option key={role} value={role} className="bg-[hsl(230_25%_10%)] text-white">
+                  {role}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label
+              htmlFor="experience-level-select"
+              className="mb-1.5 block text-xs font-medium opacity-70"
+            >
+              Experience Level <span className="opacity-60">(optional)</span>
+            </label>
+            <select
+              id="experience-level-select"
+              value={experienceLevel}
+              onChange={(e) => setExperienceLevel(e.target.value)}
+              className="pl-input !pl-3"
+            >
+              <option value="" className="bg-[hsl(230_25%_10%)] text-white">
+                Provisional Fresher baseline
+              </option>
+              {EXPERIENCE_LEVELS.map((level) => (
+                <option key={level} value={level} className="bg-[hsl(230_25%_10%)] text-white">
+                  {level}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
         <div className="mb-6 flex items-center gap-3">
           <div className="h-px flex-1 bg-white/10" />
           <span className="text-xs opacity-60">or</span>
@@ -499,7 +565,13 @@ function AnalyzeForm({ onAnalyze }: { onAnalyze: (url: string) => void }) {
         </label>
 
         <button
-          onClick={() => onAnalyze(url)}
+          onClick={() =>
+            onAnalyze({
+              githubUrl: url,
+              targetRole: targetRole || undefined,
+              experienceLevel: experienceLevel || undefined,
+            })
+          }
           disabled={!url.trim()}
           className="pl-btn-primary mt-6"
         >
@@ -525,16 +597,15 @@ const LOADING_STEPS = [
   "Generating AI insights...",
 ];
 
-function LoadingState({ onDone }: { onDone: () => void }) {
+function LoadingState() {
   const [current, setCurrent] = useState(0);
   useEffect(() => {
-    if (current >= LOADING_STEPS.length) {
-      const t = setTimeout(onDone, 500);
-      return () => clearTimeout(t);
+    if (current >= LOADING_STEPS.length - 1) {
+      return;
     }
     const t = setTimeout(() => setCurrent((c) => c + 1), 1100);
     return () => clearTimeout(t);
-  }, [current, onDone]);
+  }, [current]);
 
   return (
     <div className="pl-fade-in mx-auto max-w-xl">
@@ -589,229 +660,8 @@ function LoadingState({ onDone }: { onDone: () => void }) {
 }
 
 /* ---------------------------------------------------------------------------
- * Stage 3 — Analysis results
+ * Stage 3 — Evaluation report rendered via EvaluationReport component
  * ------------------------------------------------------------------------- */
-const OVERALL = 86;
-const CATEGORIES = [
-  { name: "Code Quality", score: 88 },
-  { name: "Architecture", score: 82 },
-  { name: "Documentation", score: 74 },
-  { name: "Scalability", score: 90 },
-  { name: "Resume Readiness", score: 92 },
-];
-const STRENGTHS = [
-  "Clean, modular folder structure with clear separation of concerns",
-  "Strong use of TypeScript with consistent typing across modules",
-  "Comprehensive README and well-documented setup steps",
-  "Good error handling and validation in critical paths",
-];
-const WEAKNESSES = [
-  "Limited unit test coverage — some core utilities untested",
-  "A few large components could be split for maintainability",
-  "Missing CI/CD pipeline configuration",
-];
-const IMPROVEMENTS = [
-  "Add Vitest/Jest tests targeting at least 70% coverage on core logic",
-  "Introduce a GitHub Actions workflow for lint, test, and build",
-  "Extract reusable UI primitives into a shared design package",
-  "Add OpenAPI/Swagger docs for backend endpoints",
-];
-const QUESTIONS = [
-  "Walk me through the architecture and why you chose this stack.",
-  "How would you scale this to handle 10x the current load?",
-  "What were the trickiest bugs you encountered and how did you fix them?",
-  "How would you add authentication and protect sensitive routes?",
-  "Describe your testing strategy and what you'd improve.",
-];
-
-function ScoreRing({ value }: { value: number }) {
-  const r = 70;
-  const c = 2 * Math.PI * r;
-  const offset = c - (value / 100) * c;
-  return (
-    <div className="relative flex h-48 w-48 items-center justify-center">
-      <div className="pl-gradient-bg absolute inset-0 rounded-full opacity-20 blur-2xl" />
-      <svg className="h-full w-full -rotate-90" viewBox="0 0 160 160">
-        <circle cx="80" cy="80" r={r} stroke="hsl(var(--pl-border))" strokeWidth="10" fill="none" />
-        <circle
-          cx="80" cy="80" r={r} fill="none" strokeWidth="10" strokeLinecap="round"
-          stroke="url(#pl-ring-grad)" strokeDasharray={c} strokeDashoffset={offset}
-          style={{ transition: "stroke-dashoffset 1.2s ease-out" }}
-        />
-        <defs>
-          <linearGradient id="pl-ring-grad" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0%" stopColor="hsl(var(--pl-primary))" />
-            <stop offset="100%" stopColor="hsl(var(--pl-accent))" />
-          </linearGradient>
-        </defs>
-      </svg>
-      <div className="absolute inset-0 flex flex-col items-center justify-center">
-        <span className="pl-gradient-text text-5xl font-bold">{value}</span>
-        <span className="text-xs uppercase tracking-wider opacity-60">Overall</span>
-      </div>
-    </div>
-  );
-}
-
-function Bar({ value }: { value: number }) {
-  return (
-    <div className="h-2 w-full overflow-hidden rounded-full bg-white/5">
-      <div
-        className="pl-gradient-bg h-full rounded-full"
-        style={{ width: `${value}%`, transition: "width 1s ease-out" }}
-      />
-    </div>
-  );
-}
-
-function Card({ children, className = "" }: { children: React.ReactNode; className?: string }) {
-  return <div className={`pl-glass rounded-2xl p-6 ${className}`}>{children}</div>;
-}
-
-function AnalysisResults({ onReset }: { onReset: () => void }) {
-  return (
-    <div className="pl-fade-in space-y-6">
-      <div className="flex items-center justify-between">
-        <div>
-          <p className="text-xs uppercase tracking-wider opacity-60">Analysis complete</p>
-          <h2 className="text-2xl font-bold">Project Evaluation Report</h2>
-        </div>
-        <button onClick={onReset} className="pl-btn-outline">
-          <RotateCcw className="h-4 w-4" /> Analyze another
-        </button>
-      </div>
-
-      <div className="grid gap-6 lg:grid-cols-3">
-        <Card className="flex flex-col items-center justify-center text-center">
-          <ScoreRing value={OVERALL} />
-          <p className="mt-4 text-sm opacity-70">Excellent project — well above average</p>
-        </Card>
-
-        <Card className="lg:col-span-2">
-          <h3 className="mb-5 text-sm font-semibold uppercase tracking-wider opacity-60">
-            Category Scores
-          </h3>
-          <div className="space-y-4">
-            {CATEGORIES.map((c) => (
-              <div key={c.name}>
-                <div className="mb-1.5 flex justify-between text-sm">
-                  <span className="font-medium">{c.name}</span>
-                  <span className="opacity-60">{c.score}/100</span>
-                </div>
-                <Bar value={c.score} />
-              </div>
-            ))}
-          </div>
-        </Card>
-      </div>
-
-      <Card>
-        <div className="mb-3 flex items-center gap-2">
-          <Sparkles className="h-4 w-4" style={{ color: "hsl(var(--pl-primary))" }} />
-          <h3 className="text-sm font-semibold uppercase tracking-wider opacity-60">AI Summary</h3>
-        </div>
-        <p className="text-sm leading-relaxed opacity-90">
-          This project demonstrates a strong grasp of modern full-stack development with thoughtful
-          architectural decisions and clean code practices. The modular structure, strong typing,
-          and clear documentation make it stand out as a portfolio-ready project. Adding automated
-          testing and a CI pipeline would push it to a production-grade level. Overall, this is a
-          well-executed project that effectively communicates the developer&apos;s technical capability.
-        </p>
-      </Card>
-
-      <div className="grid gap-6 md:grid-cols-2">
-        <Card>
-          <div className="mb-4 flex items-center gap-2">
-            <CircleCheck className="h-4 w-4" style={{ color: "hsl(var(--pl-success))" }} />
-            <h3 className="text-sm font-semibold uppercase tracking-wider opacity-60">Strengths</h3>
-          </div>
-          <ul className="space-y-2.5">
-            {STRENGTHS.map((s) => (
-              <li key={s} className="flex gap-3 text-sm">
-                <span
-                  className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full"
-                  style={{
-                    background: "hsl(var(--pl-success))",
-                    boxShadow: "0 0 8px hsl(var(--pl-success))",
-                  }}
-                />
-                <span className="opacity-90">{s}</span>
-              </li>
-            ))}
-          </ul>
-        </Card>
-
-        <Card>
-          <div className="mb-4 flex items-center gap-2">
-            <TriangleAlert className="h-4 w-4" style={{ color: "hsl(var(--pl-warning))" }} />
-            <h3 className="text-sm font-semibold uppercase tracking-wider opacity-60">Weaknesses</h3>
-          </div>
-          <ul className="space-y-2.5">
-            {WEAKNESSES.map((s) => (
-              <li key={s} className="flex gap-3 text-sm">
-                <span
-                  className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full"
-                  style={{
-                    background: "hsl(var(--pl-warning))",
-                    boxShadow: "0 0 8px hsl(var(--pl-warning))",
-                  }}
-                />
-                <span className="opacity-90">{s}</span>
-              </li>
-            ))}
-          </ul>
-        </Card>
-      </div>
-
-      <Card>
-        <div className="mb-4 flex items-center gap-2">
-          <Lightbulb className="h-4 w-4" style={{ color: "hsl(var(--pl-accent))" }} />
-          <h3 className="text-sm font-semibold uppercase tracking-wider opacity-60">
-            Improvement Suggestions
-          </h3>
-        </div>
-        <div className="grid gap-3 md:grid-cols-2">
-          {IMPROVEMENTS.map((s, i) => (
-            <div
-              key={s}
-              className="flex gap-3 rounded-xl border border-white/10 bg-white/[0.03] p-4 transition hover:border-[hsl(var(--pl-primary)/0.4)] hover:bg-[hsl(var(--pl-primary)/0.05)]"
-            >
-              <span
-                className="pl-gradient-bg pl-glow flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-xs font-bold"
-                style={{ color: "hsl(230 25% 6%)" }}
-              >
-                {i + 1}
-              </span>
-              <span className="text-sm opacity-90">{s}</span>
-            </div>
-          ))}
-        </div>
-      </Card>
-
-      <Card>
-        <div className="mb-4 flex items-center gap-2">
-          <MessageCircleQuestion className="h-4 w-4" style={{ color: "hsl(var(--pl-primary))" }} />
-          <h3 className="text-sm font-semibold uppercase tracking-wider opacity-60">
-            Interview Preparation
-          </h3>
-        </div>
-        <div className="space-y-3">
-          {QUESTIONS.map((q, i) => (
-            <div
-              key={q}
-              className="flex items-start gap-4 rounded-xl border border-white/10 bg-white/[0.03] p-4 transition hover:border-[hsl(var(--pl-accent)/0.4)] hover:shadow-[var(--pl-glow-accent)]"
-            >
-              <span className="text-xs font-bold" style={{ color: "hsl(var(--pl-accent))" }}>
-                Q{i + 1}
-              </span>
-              <span className="text-sm opacity-90">{q}</span>
-            </div>
-          ))}
-        </div>
-      </Card>
-    </div>
-  );
-}
 
 /* ---------------------------------------------------------------------------
  * Page (default export)
@@ -1162,10 +1012,11 @@ export default function DashboardPage() {
   const [activeNav, setActiveNav] = useState("dashboard");
   const [customProfile, setCustomProfile] = useState<DashboardUserProfile | null>(null);
   const [analyzeError, setAnalyzeError] = useState<string | null>(null);
-  const [historyProjects, setHistoryProjects] = useState<any[]>([]);
+  const [analysisResult, setAnalysisResult] = useState<AnalyzeResultData | null>(null);
+  const [historyProjects, setHistoryProjects] = useState<HistoryProjectRecord[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
-  const [selectedHistoryProject, setSelectedHistoryProject] = useState<any | null>(null);
+  const [selectedHistoryProject, setSelectedHistoryProject] = useState<HistoryProjectRecord | null>(null);
 
   const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:5000";
 
@@ -1235,12 +1086,17 @@ export default function DashboardPage() {
     updateUser(data);
   };
 
-  const handleAnalyze = async (githubUrl: string) => {
+  const handleAnalyze = async (input: {
+    githubUrl: string;
+    targetRole?: string;
+    experienceLevel?: string;
+  }) => {
     setAnalyzeError(null);
+    setAnalysisResult(null);
     setStage("loading");
 
     try {
-      const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:5000";
+      const requestBody = buildAnalyzeRequestBody(input);
       const response = await fetch(`${API_BASE_URL}/api/projects/analyze`, {
         method: "POST",
         headers: {
@@ -1248,7 +1104,7 @@ export default function DashboardPage() {
           // Attach the JWT token so only authenticated users can trigger analysis
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
-        body: JSON.stringify({ githubUrl }),
+        body: JSON.stringify(requestBody),
       });
 
       if (response.status === 401) {
@@ -1257,14 +1113,31 @@ export default function DashboardPage() {
         return;
       }
 
+      const payload = await response.json().catch(() => null);
+
       if (!response.ok) {
-        const err = await response.json().catch(() => ({}));
-        setAnalyzeError(err.error || "Analysis failed. Please try again.");
+        setAnalyzeError(payload?.error || "Analysis failed. Please try again.");
         setStage("idle");
         return;
       }
 
-      // Success — advance to results
+      const data = payload?.data;
+      if (!payload?.success || !data || !data.evaluation) {
+        setAnalyzeError("The evaluation service returned an unexpected response.");
+        setStage("idle");
+        return;
+      }
+
+      setAnalysisResult({
+        id: data.id,
+        githubUrl: requestBody.githubUrl,
+        repoInfo: data.repoInfo || {},
+        evaluation: data.evaluation,
+        evaluationView: data.evaluationView,
+        createdAt: data.createdAt,
+      });
+
+      // Success — advance to results with real evaluation data
       setStage("results");
     } catch {
       setAnalyzeError("Could not reach the server. Make sure the backend is running.");
@@ -1303,8 +1176,21 @@ export default function DashboardPage() {
                     <AnalyzeForm onAnalyze={handleAnalyze} />
                   </>
                 )}
-                {stage === "loading" && <LoadingState onDone={() => setStage("results")} />}
-                {stage === "results" && <AnalysisResults onReset={() => setStage("idle")}   />}
+                {stage === "loading" && <LoadingState />}
+                {stage === "results" && analysisResult && (
+                  <EvaluationReport
+                    repoInfo={analysisResult.repoInfo}
+                    evaluation={analysisResult.evaluation}
+                    evaluationView={analysisResult.evaluationView}
+                    githubUrl={analysisResult.githubUrl}
+                    createdAt={analysisResult.createdAt}
+                    headerActionLabel="Analyze another"
+                    onHeaderAction={() => {
+                      setAnalysisResult(null);
+                      setStage("idle");
+                    }}
+                  />
+                )}
               </>
             )}
             {activeNav === "settings" && <SettingsView user={user} onUpdate={handleUserUpdate} />}
@@ -1326,46 +1212,95 @@ export default function DashboardPage() {
                   </div>
                 ) : (
                   <div className="grid gap-4">
-                    {historyProjects.map((project) => (
-                      <article key={project._id} className="pl-glass flex flex-col gap-4 rounded-2xl p-5 sm:flex-row sm:items-center sm:justify-between">
-                        <div className="min-w-0">
-                          <h2 className="truncate text-lg font-semibold">{project.projectName}</h2>
-                          <a href={project.githubUrl} target="_blank" rel="noreferrer" className="mt-1 block truncate text-sm text-purple-300 hover:underline">{project.githubUrl}</a>
-                          <p className="mt-2 text-xs opacity-50">{new Date(project.createdAt).toLocaleString()}</p>
-                        </div>
-                        <div className="flex shrink-0 items-center gap-3">
-                          <div className="text-right">
-                            <div className="text-2xl font-bold">{typeof project.overallScore === "number" ? `${project.overallScore}/100` : "—"}</div>
-                            <div className="text-xs opacity-50">Overall score</div>
+                    {historyProjects.map((project) => {
+                      const card = normalizeHistoryCardState(project);
+                      return (
+                        <article
+                          key={project._id}
+                          className="pl-glass flex flex-col gap-4 rounded-2xl p-5 sm:flex-row sm:items-center sm:justify-between"
+                        >
+                          <div className="min-w-0 space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <h2 className="truncate text-lg font-semibold">
+                                {project.projectName}
+                              </h2>
+                              <span
+                                className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                                  card.format === "v1"
+                                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                                    : card.format === "unsupported"
+                                    ? "border-red-500/30 bg-red-500/10 text-red-300"
+                                    : "border-amber-500/30 bg-amber-500/10 text-amber-200"
+                                }`}
+                              >
+                                {card.badgeLabel}
+                              </span>
+                              {card.format === "v1" && project.targetRole && (
+                                <span className="rounded bg-white/10 px-2 py-0.5 text-[10px] opacity-80">
+                                  {project.targetRole}
+                                </span>
+                              )}
+                              {card.format === "v1" && project.experienceLevel && (
+                                <span className="rounded bg-white/10 px-2 py-0.5 text-[10px] opacity-80">
+                                  {project.experienceLevel}
+                                </span>
+                              )}
+                            </div>
+                            <a
+                              href={project.githubUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="block truncate text-sm text-purple-300 hover:underline"
+                            >
+                              {project.githubUrl}
+                            </a>
+                            <div className="flex flex-wrap items-center gap-3 text-xs opacity-55">
+                              <span>{new Date(project.createdAt).toLocaleString()}</span>
+                              {card.coverageText && <span>• {card.coverageText}</span>}
+                            </div>
+                            {card.compatibilityNote && (
+                              <p className="text-xs text-amber-200/80">{card.compatibilityNote}</p>
+                            )}
                           </div>
-                          <button onClick={() => openHistoryProject(project._id)} className="pl-btn-outline">View</button>
-                          <button onClick={() => removeHistoryProject(project._id)} className="pl-btn-outline border-red-500/30 text-red-300" aria-label={`Delete ${project.projectName}`}>Delete</button>
-                        </div>
-                      </article>
-                    ))}
+                          <div className="flex shrink-0 items-center gap-3">
+                            <div className="text-right">
+                              <div className="text-2xl font-bold">{card.scoreText}</div>
+                              <div className="text-xs opacity-60">
+                                {card.scoreLabel ? `${card.scoreLabel} • ` : ""}
+                                {card.scoreSubtitle}
+                              </div>
+                            </div>
+                            <button
+                              onClick={() => openHistoryProject(project._id)}
+                              className="pl-btn-outline"
+                            >
+                              View
+                            </button>
+                            <button
+                              onClick={() => removeHistoryProject(project._id)}
+                              className="pl-btn-outline border-red-500/30 text-red-300"
+                              aria-label={`Delete ${project.projectName}`}
+                            >
+                              Delete
+                            </button>
+                          </div>
+                        </article>
+                      );
+                    })}
                   </div>
                 )}
                 {selectedHistoryProject && (
-                  <div className="pl-glass space-y-4 rounded-2xl p-6">
-                    <div className="flex items-center justify-between gap-3">
-                      <h2 className="text-xl font-bold">{selectedHistoryProject.projectName} – Evaluation</h2>
-                      <button onClick={() => setSelectedHistoryProject(null)} className="pl-btn-outline">Close</button>
-                    </div>
-                    <p className="text-sm opacity-70">{selectedHistoryProject.evaluation?.interviewerVerdict || "Evaluation details"}</p>
-                    <div className="grid gap-4 sm:grid-cols-2">
-                      {[
-                        ["Strengths", selectedHistoryProject.evaluation?.strengths],
-                        ["Weaknesses", selectedHistoryProject.evaluation?.weaknesses],
-                        ["Improvement suggestions", selectedHistoryProject.evaluation?.improvementSuggestions],
-                        ["Resume points", selectedHistoryProject.evaluation?.resumePoints],
-                        ["Interview questions", selectedHistoryProject.evaluation?.interviewQuestions],
-                      ].map(([label, values]: any) => (
-                        <div key={label} className="rounded-xl bg-white/5 p-4">
-                          <h3 className="mb-2 font-semibold">{label}</h3>
-                          {Array.isArray(values) && values.length ? <ul className="list-disc space-y-1 pl-5 text-sm opacity-80">{values.map((value: string, index: number) => <li key={index}>{value}</li>)}</ul> : <p className="text-sm opacity-50">No details available.</p>}
-                        </div>
-                      ))}
-                    </div>
+                  <div className="pl-glass rounded-2xl p-6">
+                    <EvaluationReport
+                      repoInfo={selectedHistoryProject.repoInfo}
+                      evaluation={selectedHistoryProject.evaluation}
+                      evaluationView={selectedHistoryProject.evaluationView}
+                      githubUrl={selectedHistoryProject.githubUrl}
+                      projectName={selectedHistoryProject.projectName}
+                      createdAt={selectedHistoryProject.createdAt}
+                      headerActionLabel="Close"
+                      onHeaderAction={() => setSelectedHistoryProject(null)}
+                    />
                   </div>
                 )}
               </section>

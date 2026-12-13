@@ -1,5 +1,6 @@
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
+const { ensureDbConnected } = require('../utils/dbHelper');
 
 const protect = async (req, res, next) => {
   let token;
@@ -8,12 +9,22 @@ const protect = async (req, res, next) => {
     req.headers.authorization &&
     req.headers.authorization.startsWith('Bearer')
   ) {
+    token = req.headers.authorization.split(' ')[1];
+
+    let decoded;
     try {
-      token = req.headers.authorization.split(' ')[1];
-
       const jwtSecret = process.env.JWT_SECRET || 'projectlens_dev_jwt_secret_key_2026_super_secure';
-      const decoded = jwt.verify(token, jwtSecret);
+      decoded = jwt.verify(token, jwtSecret);
+    } catch (error) {
+      return res.status(401).json({
+        success: false,
+        error: 'Not authorized, token verification failed',
+      });
+    }
 
+    if (!ensureDbConnected(res)) return;
+
+    try {
       const user = await User.findById(decoded.id).select('-password');
       if (!user) {
         return res.status(401).json({
@@ -25,9 +36,9 @@ const protect = async (req, res, next) => {
       req.user = user;
       return next();
     } catch (error) {
-      return res.status(401).json({
+      return res.status(503).json({
         success: false,
-        error: 'Not authorized, token verification failed',
+        error: 'Database error while verifying authenticated user.',
       });
     }
   }
