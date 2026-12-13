@@ -2,10 +2,7 @@ const { OAuth2Client } = require('google-auth-library');
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 const { ensureDbConnected } = require('../utils/dbHelper');
-
-const getJwtSecret = () => {
-  return process.env.JWT_SECRET || 'projectlens_dev_jwt_secret_key_2026_super_secure';
-};
+const { getJwtSecret } = require('../utils/jwtHelper');
 
 const getGoogleClientId = () => {
   return (
@@ -75,7 +72,7 @@ const googleAuth = async (req, res) => {
 
     const normalizedEmail = email.toLowerCase().trim();
 
-    if (!ensureDbConnected(res)) return;
+    if (!(await ensureDbConnected(res))) return;
 
     // CASE A: User already exists with this Google ID
     let user = await User.findOne({ googleId });
@@ -156,7 +153,7 @@ const register = async (req, res) => {
 
     const normalizedEmail = email.toLowerCase().trim();
 
-    if (!ensureDbConnected(res)) return;
+    if (!(await ensureDbConnected(res))) return;
 
     const existingUser = await User.findOne({ email: normalizedEmail });
     if (existingUser) {
@@ -214,7 +211,7 @@ const login = async (req, res) => {
 
     const normalizedEmail = email.toLowerCase().trim();
 
-    if (!ensureDbConnected(res)) return;
+    if (!(await ensureDbConnected(res))) return;
 
     const user = await User.findOne({ email: normalizedEmail });
 

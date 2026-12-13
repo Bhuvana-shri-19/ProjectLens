@@ -1,6 +1,7 @@
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 const { ensureDbConnected } = require('../utils/dbHelper');
+const { getJwtSecret } = require('../utils/jwtHelper');
 
 const protect = async (req, res, next) => {
   let token;
@@ -11,9 +12,19 @@ const protect = async (req, res, next) => {
   ) {
     token = req.headers.authorization.split(' ')[1];
 
+    let jwtSecret;
+    try {
+      jwtSecret = getJwtSecret();
+    } catch (configError) {
+      console.error('Auth configuration error:', configError.message);
+      return res.status(500).json({
+        success: false,
+        error: 'Server authentication configuration error.',
+      });
+    }
+
     let decoded;
     try {
-      const jwtSecret = process.env.JWT_SECRET || 'projectlens_dev_jwt_secret_key_2026_super_secure';
       decoded = jwt.verify(token, jwtSecret);
     } catch (error) {
       return res.status(401).json({
@@ -22,7 +33,7 @@ const protect = async (req, res, next) => {
       });
     }
 
-    if (!ensureDbConnected(res)) return;
+    if (!(await ensureDbConnected(res))) return;
 
     try {
       const user = await User.findById(decoded.id).select('-password');

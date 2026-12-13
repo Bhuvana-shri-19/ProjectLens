@@ -138,7 +138,7 @@ function createProjectController(dependencies = {}) {
 
   const analyzeProject = async (req, res) => {
     try {
-      if (!checkDbConnected(res)) return;
+      if (!(await checkDbConnected(res))) return;
 
       if (!req.user || !req.user._id) {
         return res.status(401).json({
@@ -325,7 +325,7 @@ function createProjectController(dependencies = {}) {
 
   const getProjects = async (req, res) => {
     try {
-      if (!checkDbConnected(res)) return;
+      if (!(await checkDbConnected(res))) return;
       if (!req.user || !req.user._id) {
         return res.status(401).json({
           success: false,
@@ -368,7 +368,7 @@ function createProjectController(dependencies = {}) {
 
   const getProjectById = async (req, res) => {
     try {
-      if (!checkDbConnected(res)) return;
+      if (!(await checkDbConnected(res))) return;
       if (!req.user || !req.user._id) {
         return res.status(401).json({
           success: false,
@@ -404,7 +404,7 @@ function createProjectController(dependencies = {}) {
 
   const deleteProject = async (req, res) => {
     try {
-      if (!checkDbConnected(res)) return;
+      if (!(await checkDbConnected(res))) return;
       if (!req.user || !req.user._id) {
         return res.status(401).json({
           success: false,
