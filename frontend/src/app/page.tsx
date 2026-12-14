@@ -180,7 +180,7 @@ export default function LandingPage() {
               <p className="text-slate-300 text-base leading-relaxed mb-4">
                 ProjectLens is an AI-powered evaluation platform built to bridge the gap between what developers build and what hiring teams actually look for. It helps students, developers, and job seekers understand their project&apos;s true market value — before walking into an interview room.
               </p>
-              <p className="text-slate-400 text-sm">Built with Next.js · Node.js · OpenAI · MongoDB</p>
+              <p className="text-slate-400 text-sm">Built with Next.js · Node.js · Groq AI · MongoDB</p>
             </div>
           </div>
 

@@ -5,7 +5,7 @@
  * Single-file dashboard page containing all UI, styles and stage logic.
  *
  * Stages:
- *   idle    -> AnalyzeForm (GitHub URL + ZIP upload)
+ *   idle    -> AnalyzeForm (GitHub URL; ZIP upload coming soon)
  *   loading -> Animated multi-step progress
  *   results -> Full evaluation report (score, categories, summary, etc.)
  *
@@ -558,11 +558,23 @@ function AnalyzeForm({
           <div className="h-px flex-1 bg-white/10" />
         </div>
 
-        <label className="flex cursor-pointer items-center justify-center gap-3 rounded-xl border border-dashed border-white/15 bg-white/5 px-4 py-5 text-sm opacity-80 transition hover:border-[hsl(var(--pl-primary)/0.6)] hover:opacity-100">
-          <Upload className="h-4 w-4" />
-          <span>Upload ZIP file <span className="text-xs opacity-60">(optional)</span></span>
-          <input type="file" accept=".zip" className="hidden" />
-        </label>
+        <div
+          aria-disabled="true"
+          className="flex cursor-not-allowed items-center justify-between gap-3 rounded-xl border border-dashed border-white/10 bg-white/[0.03] px-4 py-4 text-sm opacity-60"
+        >
+          <div className="flex items-center gap-3">
+            <Upload className="h-4 w-4 shrink-0" />
+            <div className="text-left">
+              <span className="font-medium">Upload ZIP file</span>
+              <p className="text-xs opacity-70">
+                ZIP archive analysis is not available yet — evaluate via public GitHub URL above.
+              </p>
+            </div>
+          </div>
+          <span className="shrink-0 rounded-full border border-white/15 bg-white/5 px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider opacity-80">
+            Coming Soon
+          </span>
+        </div>
 
         <button
           onClick={() =>
@@ -694,7 +706,7 @@ function SettingsView({
   const [aiConfig, setAiConfig] = useState({
     deepAnalysis: true,
     securityFocus: false,
-    model: "lens-v4"
+    model: "openai/gpt-oss-120b"
   });
 
   const [securityStep, setSecurityStep] = useState<"overview" | "change-password">("overview");
@@ -864,29 +876,44 @@ function SettingsView({
                 </div>
 
                 <div className="space-y-3">
-                  <label className="text-xs font-semibold uppercase tracking-wider opacity-50">Analysis Model</label>
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs font-semibold uppercase tracking-wider opacity-50">
+                      Evaluation Model
+                    </label>
+                    <span className="text-[11px] opacity-55">
+                      Configured on backend via Groq
+                    </span>
+                  </div>
                   <div className="grid gap-3 sm:grid-cols-2">
-                    <button 
-                      onClick={() => setAiConfig({...aiConfig, model: "lens-v4"})}
-                      className={`flex flex-col gap-1 rounded-xl border p-4 text-left transition-all ${
-                        aiConfig.model === "lens-v4" 
-                          ? "border-[hsl(var(--pl-primary)/0.5)] bg-[hsl(var(--pl-primary)/0.1)] shadow-[var(--pl-glow)]" 
-                          : "border-white/10 bg-white/5 hover:border-white/20"
-                      }`}
+                    <div
+                      className="flex flex-col gap-1 rounded-xl border border-[hsl(var(--pl-primary)/0.5)] bg-[hsl(var(--pl-primary)/0.1)] p-4 text-left shadow-[var(--pl-glow)]"
                     >
-                      <span className="text-sm font-bold">Lens-Core v4</span>
-                      <span className="text-[10px] opacity-60">Fast, optimized for quality checks.</span>
-                    </button>
-                    <button 
-                      onClick={() => setAiConfig({...aiConfig, model: "gpt-4"})}
-                      className={`flex flex-col gap-1 rounded-xl border p-4 text-left transition-all ${
-                        aiConfig.model === "gpt-4" 
-                          ? "border-[hsl(var(--pl-primary)/0.5)] bg-[hsl(var(--pl-primary)/0.1)] shadow-[var(--pl-glow)]" 
-                          : "border-white/10 bg-white/5 hover:border-white/20"
-                      }`}
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-bold">Groq AI</span>
+                        <span className="rounded-full bg-[hsl(var(--pl-primary)/0.2)] px-2 py-0.5 text-[10px] font-semibold text-white">
+                          Active
+                        </span>
+                      </div>
+                      <span className="text-xs font-mono opacity-80">{aiConfig.model}</span>
+                      <span className="text-[10px] opacity-60">
+                        Powers 10-dimension evidence-based GitHub repository evaluations.
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled
+                      aria-disabled="true"
+                      className="flex cursor-not-allowed flex-col gap-1 rounded-xl border border-white/10 bg-white/[0.03] p-4 text-left opacity-55"
                     >
-                      <span className="text-sm font-bold">GPT-4o DeepMind</span>
-                      <span className="text-[10px] opacity-60">Maximum precision for complex repos.</span>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-bold">Custom Model Selection</span>
+                        <span className="rounded-full border border-white/15 bg-white/5 px-2 py-0.5 text-[10px] font-semibold uppercase">
+                          Unavailable
+                        </span>
+                      </div>
+                      <span className="text-[10px] opacity-70">
+                        Model switching is disabled; all evaluations use the backend-configured Groq model.
+                      </span>
                     </button>
                   </div>
                 </div>
