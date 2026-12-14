@@ -213,7 +213,7 @@ function buildCompactSchemaSpec(resolvedRole, expCtx) {
         dimension_name: 'canonical name',
         status: DIMENSION_STATUSES.join('|'),
         weight: 'canonical weight int',
-        score: 'int 0..100|null',
+        score: 'JSON number 0..100 (e.g. 72)|null',
         score_label: 'label|null',
         assessment: 'str',
         evidence: [
@@ -478,7 +478,7 @@ function buildEvaluationPrompt(input) {
     `- Review code quality, architecture, security boundaries, and reliability relative to role and experience level.`,
     ``,
     `SCORING & BACKEND OWNERSHIP RULES:`,
-    `- Assign JSON integer scores (0-100, numeric — never number words) and matching score_label values ONLY for "evaluated" dimensions (boundaries: 59="Developing", 60="Competent", 74="Competent", 75="Strong", 89="Strong", 90="Exceptional").`,
+    `- Assign unquoted JSON integer scores (0-100, e.g. {"status":"evaluated","weight":8,"score":50,"score_label":"Developing"}, NEVER quoted strings or number words; null if not_verifiable/not_applicable) and matching score_label values (boundaries: 59="Developing", 60="Competent", 74="Competent", 75="Strong", 89="Strong", 90="Exceptional").`,
     `- Score scale: ${formatScoreScaleSection()}. Keep canonical "weight" exact. Do NOT alter weights.`,
     `- strengths[], weaknesses[], and resume_readiness.verified_resume_points[] MUST include non-empty evidence_paths[] citing >=1 retrieved path (cite inspected manifest/entry file for gaps; NEVER invent paths or put pathless/unverified claims in verified_resume_points — move unverified claims to resume_readiness.missing_information, or use [] if none are backed by retrieved files).`,
     `- NEVER compute aggregate metrics: return "overall_score": null and "evaluated_weight_coverage": null inside "evaluation_confidence". The backend scoring engine computes them.`,

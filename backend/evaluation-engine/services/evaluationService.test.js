@@ -1,7 +1,11 @@
 const assert = require('assert');
 const { DIMENSIONS, VERSIONS, getScoreLabel } = require('../config/rubricConfig');
 const { inspectRepository } = require('../inspection/repoInspector');
-const { evaluateGithubRepository } = require('./evaluationService');
+const {
+  evaluateGithubRepository,
+  normalizeEvaluatedDimensionScore,
+} = require('./evaluationService');
+const { validateEvaluationOutput } = require('../validators/evaluationValidator');
 
 function makeSyntheticInspection(overrides = {}) {
   return inspectRepository({
@@ -817,6 +821,128 @@ async function runTests() {
       )
     );
     console.log('18. Regression (verified_resume_points evidence_paths repair & strict rejection): PASS');
+  }
+
+  // 19. Regression: reliability score handling ("fifty", 50, "50", invalid words, out-of-range)
+  {
+    const inspection = makeSyntheticInspection();
+
+    const makeWithReliabilityScore = (scoreValue, scoreLabel = 'Developing') => {
+      const payload = buildValidAiPayload();
+      const rel = payload.dimension_scores.find((d) => d.dimension_id === 'reliability');
+      rel.score = scoreValue;
+      rel.score_label = scoreLabel;
+      return payload;
+    };
+
+    // 19a. Direct unit checks on strict score normalization
+    assert.strictEqual(normalizeEvaluatedDimensionScore('fifty'), 50);
+    assert.strictEqual(normalizeEvaluatedDimensionScore(' Fifty '), 50);
+    assert.strictEqual(normalizeEvaluatedDimensionScore(50), 50);
+    assert.strictEqual(normalizeEvaluatedDimensionScore('50'), 50);
+    assert.strictEqual(normalizeEvaluatedDimensionScore('seventy-five'), 75);
+    assert.strictEqual(normalizeEvaluatedDimensionScore('zero'), 0);
+    assert.strictEqual(normalizeEvaluatedDimensionScore('one hundred'), 100);
+
+    for (const invalidVal of [
+      'about fifty',
+      'fifty ten',
+      'twenty twenty',
+      'high',
+      'fifty percent',
+      'negative fifty',
+      'one hundred five',
+      'two hundred',
+      '50.5',
+      '-5',
+      '105',
+      '',
+    ]) {
+      assert.strictEqual(
+        normalizeEvaluatedDimensionScore(invalidVal),
+        invalidVal,
+        `Ambiguous/invalid score "${invalidVal}" must NOT be converted`
+      );
+    }
+
+    // 19b. Direct validator still rejects raw string/word without normalization
+    const directValidatorRes = validateEvaluationOutput(makeWithReliabilityScore('fifty'), {
+      retrievedFiles: inspection.trusted_retrieved_paths,
+    });
+    assert.strictEqual(directValidatorRes.valid, false);
+    assert(directValidatorRes.errors.some((e) => /received fifty/i.test(e.message)));
+
+    // 19c. Pipeline safely normalizes "reliability": "fifty", "reliability": 50, and "reliability": "50"
+    for (const validInputScore of ['fifty', 50, '50']) {
+      const res = await evaluateGithubRepository(
+        { githubUrl: 'https://github.com/example-org/service-test-repo' },
+        {
+          inspectGithubRepository: async () => inspection,
+          getGroqModel: () => 'synthetic-model',
+          callGroq: async () => JSON.stringify(makeWithReliabilityScore(validInputScore, 'Developing')),
+        }
+      );
+
+      const reliabilityDim = res.evaluation.dimension_scores.find(
+        (d) => d.dimension_id === 'reliability'
+      );
+      assert.strictEqual(reliabilityDim.score, 50);
+      assert.strictEqual(typeof reliabilityDim.score, 'number');
+      assert.strictEqual(reliabilityDim.score_label, 'Developing');
+      // Weighted sum: all other evaluated dimensions (weight 82) = 80, reliability (weight 8) = 50
+      // (80*82 + 50*8) / 90 = (6560 + 400) / 90 = 6960 / 90 = 77.33 -> 77 (Strong)
+      assert.strictEqual(res.evaluation.overall_score, 77);
+      assert.strictEqual(res.metadata.overall_score_label, 'Strong');
+    }
+
+    // 19d. Excluded dimension with "fifty" is NOT normalized into a passable score (stays rejected)
+    const excludedBad = makeWithReliabilityScore('fifty', null);
+    const relExcluded = excludedBad.dimension_scores.find((d) => d.dimension_id === 'reliability');
+    relExcluded.status = 'not_verifiable';
+    await assert.rejects(
+      () =>
+        evaluateGithubRepository(
+          { githubUrl: 'https://github.com/example-org/service-test-repo' },
+          {
+            inspectGithubRepository: async () => inspection,
+            getGroqModel: () => 'synthetic-model',
+            callGroq: async () => JSON.stringify(excludedBad),
+          }
+        ),
+      (err) => err.code === 'EVALUATION_VALIDATION_FAILED'
+    );
+
+    // 19e. Invalid words & out-of-range scores trigger numeric repair prompt and reject cleanly if unfixed
+    for (const badScore of ['about fifty', 'high', -1, 101, '105']) {
+      let repairPromptSeen = '';
+      let systemPromptSeen = '';
+      let rejected = null;
+      try {
+        await evaluateGithubRepository(
+          { githubUrl: 'https://github.com/example-org/service-test-repo' },
+          {
+            inspectGithubRepository: async () => inspection,
+            getGroqModel: () => 'synthetic-model',
+            callGroq: async ({ messages }) => {
+              if (messages.length > 2) {
+                systemPromptSeen = messages[0].content;
+                repairPromptSeen = messages[messages.length - 1].content;
+              }
+              return JSON.stringify(makeWithReliabilityScore(badScore, 'Developing'));
+            },
+          }
+        );
+      } catch (err) {
+        rejected = err;
+      }
+      assert(rejected !== null, `Expected rejection for invalid score ${String(badScore)}`);
+      assert.strictEqual(rejected.code, 'EVALUATION_VALIDATION_FAILED');
+      assert(systemPromptSeen.includes('"score":50'));
+      assert(repairPromptSeen.includes('unquoted JSON integer from 0 to 100'));
+      assert(repairPromptSeen.includes('"score":50'));
+    }
+
+    console.log('19. Regression (reliability score handling: "fifty", 50, "50", invalid words, out-of-range): PASS');
   }
 
   console.log('ALL EVALUATION SERVICE TESTS PASSED');

@@ -183,6 +183,122 @@ function mapGroqError(error, model) {
   );
 }
 
+const SCORE_UNIT_WORDS = Object.freeze({
+  zero: 0,
+  one: 1,
+  two: 2,
+  three: 3,
+  four: 4,
+  five: 5,
+  six: 6,
+  seven: 7,
+  eight: 8,
+  nine: 9,
+  ten: 10,
+  eleven: 11,
+  twelve: 12,
+  thirteen: 13,
+  fourteen: 14,
+  fifteen: 15,
+  sixteen: 16,
+  seventeen: 17,
+  eighteen: 18,
+  nineteen: 19,
+});
+
+const SCORE_TENS_WORDS = Object.freeze({
+  twenty: 20,
+  thirty: 30,
+  forty: 40,
+  fifty: 50,
+  sixty: 60,
+  seventy: 70,
+  eighty: 80,
+  ninety: 90,
+});
+
+/**
+ * Normalizes unambiguous integer strings ("50") and standard English integer words ("fifty")
+ * in 0..100 to a plain JavaScript integer. Ambiguous phrases, non-integers, and out-of-range
+ * values are returned unchanged so strict validation rejects them cleanly.
+ */
+function normalizeEvaluatedDimensionScore(rawScore) {
+  if (typeof rawScore === 'number' || typeof rawScore !== 'string') {
+    return rawScore;
+  }
+
+  const trimmed = rawScore.trim();
+  if (!trimmed) {
+    return rawScore;
+  }
+
+  if (/^\d+$/.test(trimmed)) {
+    const parsedInt = Number(trimmed);
+    if (Number.isSafeInteger(parsedInt) && parsedInt >= 0 && parsedInt <= 100) {
+      return parsedInt;
+    }
+    return rawScore;
+  }
+
+  const normalized = trimmed.toLowerCase().replace(/\s+/g, ' ');
+  if (normalized === 'hundred' || normalized === 'one hundred' || normalized === 'one-hundred') {
+    return 100;
+  }
+
+  if (Object.prototype.hasOwnProperty.call(SCORE_UNIT_WORDS, normalized)) {
+    return SCORE_UNIT_WORDS[normalized];
+  }
+
+  if (Object.prototype.hasOwnProperty.call(SCORE_TENS_WORDS, normalized)) {
+    return SCORE_TENS_WORDS[normalized];
+  }
+
+  const compoundParts = normalized.includes('-')
+    ? normalized.split('-')
+    : normalized.split(' ');
+  if (compoundParts.length === 2) {
+    const [tensWord, unitWord] = compoundParts;
+    if (
+      Object.prototype.hasOwnProperty.call(SCORE_TENS_WORDS, tensWord) &&
+      Object.prototype.hasOwnProperty.call(SCORE_UNIT_WORDS, unitWord) &&
+      SCORE_UNIT_WORDS[unitWord] >= 1 &&
+      SCORE_UNIT_WORDS[unitWord] <= 9
+    ) {
+      return SCORE_TENS_WORDS[tensWord] + SCORE_UNIT_WORDS[unitWord];
+    }
+  }
+
+  return rawScore;
+}
+
+function normalizeParsedEvaluationPayload(parsedCandidate) {
+  if (
+    !parsedCandidate ||
+    typeof parsedCandidate !== 'object' ||
+    Array.isArray(parsedCandidate) ||
+    !Array.isArray(parsedCandidate.dimension_scores)
+  ) {
+    return parsedCandidate;
+  }
+
+  return {
+    ...parsedCandidate,
+    dimension_scores: parsedCandidate.dimension_scores.map((item) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item) || item.status !== 'evaluated') {
+        return item;
+      }
+      const normalizedScore = normalizeEvaluatedDimensionScore(item.score);
+      if (normalizedScore === item.score) {
+        return item;
+      }
+      return {
+        ...item,
+        score: normalizedScore,
+      };
+    }),
+  };
+}
+
 function parseAiJsonResponse(rawContent) {
   if (rawContent !== null && typeof rawContent === 'object' && !Array.isArray(rawContent)) {
     return rawContent;
@@ -250,7 +366,7 @@ function buildRepairInstruction(failureKind, details, { truncatedByLength = fals
     '- overall_score MUST be null and evaluation_confidence.evaluated_weight_coverage MUST be null.',
     '- Only cite file paths from Trusted Inspected File Paths.',
     '- Use null line numbers when unavailable.',
-    '- Dimension score MUST be a JSON numeric integer (e.g. 50, NEVER a string/word) or null.',
+    '- Dimension score MUST be an unquoted JSON integer from 0 to 100 (NEVER a string or number word) or null when not_verifiable/not_applicable. Valid JSON example: {"dimension_id":"reliability","status":"evaluated","weight":8,"score":50,"score_label":"Developing"}.',
     '- Match exact inclusive score_label bands: 0-19="Very Weak", 20-39="Weak", 40-59="Developing", 60-74="Competent", 75-89="Strong", 90-100="Exceptional".',
     '- Every evidence item (in dimension_scores and technical_findings) MUST be an object { file_path, line_start, line_end, component, observation, evidence_type }.',
     '- Every strengths[], weaknesses[], and resume_readiness.verified_resume_points[] item MUST have a non-empty evidence_paths array citing only retrieved file paths from Trusted Inspected File Paths (never invent paths).',
@@ -524,7 +640,7 @@ async function evaluateGithubRepository(input, dependencies = {}) {
 
       let parsedCandidate = null;
       try {
-        parsedCandidate = parseAiJsonResponse(currentRaw);
+        parsedCandidate = normalizeParsedEvaluationPayload(parseAiJsonResponse(currentRaw));
       } catch (parseErr) {
         attemptParseError = parseErr;
       }
@@ -697,5 +813,8 @@ module.exports = {
   MAX_VALIDATION_REPAIR_ATTEMPTS,
   isValidGithubRepoUrl,
   parseAiJsonResponse,
+  normalizeEvaluatedDimensionScore,
+  normalizeParsedEvaluationPayload,
+  buildRepairInstruction,
   evaluateGithubRepository,
 };
