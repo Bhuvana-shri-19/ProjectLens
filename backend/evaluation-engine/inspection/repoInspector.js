@@ -14,8 +14,13 @@ const {
   fetchRepoData,
   selectRelevantFiles,
   shouldSkipPath,
+  isSecretFile,
+  isSafeEnvTemplate: helperIsSafeEnvTemplate,
   LIMITS,
 } = require('../../utils/githubHelper');
+const {
+  assessInspectionCompleteness,
+} = require('./completenessAssessor');
 const {
   containsSecretLikeValue,
   redactSecrets,
@@ -164,56 +169,11 @@ function isReadmePath(filePath) {
 }
 
 function isSafeEnvTemplate(filenameLower) {
-  return (
-    filenameLower === '.env.example' ||
-    filenameLower === '.env.sample' ||
-    filenameLower === '.env.template'
-  );
+  return helperIsSafeEnvTemplate(filenameLower);
 }
 
 function isSensitiveFilePath(filePath) {
-  const normalized = normalizeRepoPath(filePath).toLowerCase();
-  const filename = path.posix.basename(normalized);
-  if (!filename || isSafeEnvTemplate(filename)) return false;
-
-  if (
-    filename === '.env' ||
-    filename.startsWith('.env.') ||
-    filename.includes('.secret') ||
-    filename === 'secrets.json' ||
-    filename === 'secrets.yaml' ||
-    filename === 'secrets.yml' ||
-    filename.endsWith('.pem') ||
-    filename.endsWith('.key') ||
-    filename.endsWith('.p12') ||
-    filename.endsWith('.pfx') ||
-    filename.endsWith('.crt') ||
-    filename.endsWith('.cer') ||
-    filename.endsWith('.der') ||
-    filename.endsWith('.jks') ||
-    filename.startsWith('id_rsa') ||
-    filename.startsWith('id_ed25519') ||
-    filename.startsWith('id_ecdsa') ||
-    filename.startsWith('id_dsa') ||
-    filename === '.htpasswd' ||
-    filename === '.netrc' ||
-    filename === '.npmrc' ||
-    filename === '.pypirc' ||
-    filename === 'serviceaccountkey.json' ||
-    filename.includes('credentials')
-  ) {
-    return true;
-  }
-
-  // Non-code credential/token data files (e.g., token.json, access_token.txt)
-  if (
-    /^(?:access_)?tokens?\.(json|txt|ya?ml|ini|cfg)$/i.test(filename) ||
-    /^secrets?\.(json|txt|ya?ml|toml|ini|cfg)$/i.test(filename)
-  ) {
-    return true;
-  }
-
-  return false;
+  return isSecretFile(filePath);
 }
 
 function isDependencyOrBuildPath(filePath) {
@@ -922,6 +882,23 @@ function inspectRepository(repoInput = {}, options = {}) {
       ? Math.round(((trustedRetrievedPaths.length / totalFilesDiscovered) * 100 + Number.EPSILON) * 10) / 10
       : null;
 
+  const completenessReport = assessInspectionCompleteness({
+    discoveredPaths,
+    totalFilesDiscovered,
+    treeTruncated,
+    filesInspected,
+    filesExcluded,
+    securityFindings,
+    lineNumbersAvailable: overallLineNumbersAvailable,
+    hasReadme,
+    readmeIncluded,
+    readmeTruncated: Boolean(readmeIncluded && rawReadme.length >= LIMITS.MAX_README_CHARS),
+  });
+
+  for (const extraLimit of completenessReport.additional_limitations) {
+    limitations.push(extraLimit);
+  }
+
   // Sanitize folder structure sample so sensitive paths never appear
   const rawFolderSample = Array.isArray(input.folderStructure) ? input.folderStructure : [];
   const folderStructureSample = rawFolderSample
@@ -965,15 +942,22 @@ function inspectRepository(repoInput = {}, options = {}) {
       is_complete: isComplete,
       total_files_discovered: totalFilesDiscovered,
       candidate_files_identified: candidateCount,
+      eligible_file_count: completenessReport.inspection_metrics.eligible_files,
       retrieved_file_count: retrievedPathSet.size,
       inspected_file_count: filesInspected.length,
       excluded_file_count: filesExcluded.length,
+      skipped_file_count: completenessReport.inspection_metrics.skipped_files,
+      truncated_file_count: completenessReport.inspection_metrics.truncated_files,
       coverage_percentage: coveragePercentage,
       total_source_chars: totalSourceChars,
       budget_limits: { ...LIMITS },
       tree_truncated: treeTruncated,
       inspected_at: new Date().toISOString(),
     },
+    inspection_metrics: completenessReport.inspection_metrics,
+    architecture_profile: completenessReport.architecture_profile,
+    inspection_completeness: completenessReport.inspection_completeness,
+    confidence_assessment: completenessReport.confidence_assessment,
     files_inspected: filesInspected,
     files_excluded: filesExcluded,
     file_categories: fileCategories,

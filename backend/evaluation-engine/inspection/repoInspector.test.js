@@ -331,7 +331,298 @@ async function runTests() {
     assert.deepStrictEqual(empty.trusted_retrieved_paths, []);
     assert.strictEqual(empty.line_numbers_available, false);
     assert(empty.inspection_limitations.some((l) => /empty/i.test(l)));
+    assert.strictEqual(empty.architecture_profile.architecture_type, 'empty');
+    assert.strictEqual(empty.inspection_completeness.status, 'insufficient');
+    assert.strictEqual(empty.confidence_assessment.max_allowed_confidence, 'low');
     console.log('13. Empty repository handling: PASS');
+  }
+
+  // 14. Sensitive-file consistency with githubHelper (tokens.json & credential source modules allowed)
+  {
+    const result = inspectRepository({
+      allFiles: [
+        '.env',
+        'config/credentials.json',
+        'secrets/access_token.json',
+        'design/tokens.json',
+        'backend/controllers/credentialsController.js',
+        'src/auth/verifyCredentials.ts',
+      ],
+      sourceFiles: [
+        { path: '.env', content: 'SECRET=never_show' },
+        { path: 'secrets/access_token.json', content: '{"token":"secret"}' },
+        { path: 'design/tokens.json', content: '{"colorPrimary":"#6366f1"}' },
+        { path: 'backend/controllers/credentialsController.js', content: 'exports.verify = () => true;' },
+        { path: 'src/auth/verifyCredentials.ts', content: 'export const check = () => true;' },
+      ],
+    });
+
+    assert.strictEqual(result.trusted_retrieved_paths.includes('.env'), false);
+    assert.strictEqual(result.trusted_retrieved_paths.includes('config/credentials.json'), false);
+    assert.strictEqual(result.trusted_retrieved_paths.includes('secrets/access_token.json'), false);
+    assert(result.trusted_retrieved_paths.includes('design/tokens.json'));
+    assert(result.trusted_retrieved_paths.includes('backend/controllers/credentialsController.js'));
+    assert(result.trusted_retrieved_paths.includes('src/auth/verifyCredentials.ts'));
+    console.log('14. Consistent sensitive-file detection (design tokens & source kept): PASS');
+  }
+
+  // 15. Architecture-relative completeness: frontend-only & backend-only achieve high confidence without false penalties
+  {
+    const frontendOnly = inspectRepository({
+      githubUrl: 'https://github.com/example-org/fe-only',
+      defaultBranch: 'main',
+      allFiles: [
+        'package.json',
+        'src/app/page.tsx',
+        'src/components/Card.tsx',
+        'src/components/Card.test.tsx',
+      ],
+      sourceFiles: [
+        { path: 'package.json', content: '{"name":"fe-only","dependencies":{"next":"16.0.0"}}' },
+        { path: 'src/app/page.tsx', content: 'export default function Page() { return <main />; }' },
+        { path: 'src/components/Card.tsx', content: 'export const Card = () => <div />;' },
+        { path: 'src/components/Card.test.tsx', content: 'test("renders", () => {});' },
+      ],
+    });
+
+    assert.strictEqual(frontendOnly.architecture_profile.architecture_type, 'frontend_only');
+    assert(frontendOnly.architecture_profile.not_applicable_layers.includes('backend'));
+    assert(frontendOnly.architecture_profile.not_applicable_layers.includes('api'));
+    assert(frontendOnly.architecture_profile.not_applicable_layers.includes('database'));
+    assert.deepStrictEqual(frontendOnly.architecture_profile.missing_evidence_layers, []);
+    assert.strictEqual(frontendOnly.inspection_completeness.status, 'complete');
+    assert.strictEqual(frontendOnly.inspection_completeness.layer_coverage_percentage, 100);
+    assert.strictEqual(frontendOnly.inspection_completeness.eligible_file_coverage_percentage, 100);
+    assert.strictEqual(frontendOnly.inspection_completeness.rubric_coverage_independent, true);
+    assert.strictEqual(frontendOnly.confidence_assessment.max_allowed_confidence, 'high');
+    assert.strictEqual(frontendOnly.confidence_assessment.evidence_quality, 'strong');
+
+    const backendOnly = inspectRepository({
+      githubUrl: 'https://github.com/example-org/be-only',
+      defaultBranch: 'main',
+      allFiles: [
+        'package.json',
+        'server.js',
+        'routes/items.js',
+        'models/Item.js',
+        'tests/items.test.js',
+      ],
+      sourceFiles: [
+        { path: 'package.json', content: '{"name":"be-only","dependencies":{"express":"4.19.0"}}' },
+        { path: 'server.js', content: 'const express = require("express"); module.exports = express();' },
+        { path: 'routes/items.js', content: 'exports.list = () => [];' },
+        { path: 'models/Item.js', content: 'exports.Item = {};' },
+        { path: 'tests/items.test.js', content: 'test("api", () => {});' },
+      ],
+    });
+
+    assert.strictEqual(backendOnly.architecture_profile.architecture_type, 'backend_only');
+    assert(backendOnly.architecture_profile.not_applicable_layers.includes('frontend'));
+    assert.deepStrictEqual(backendOnly.architecture_profile.missing_evidence_layers, []);
+    assert.strictEqual(backendOnly.inspection_completeness.status, 'complete');
+    assert.strictEqual(backendOnly.inspection_completeness.layer_coverage_percentage, 100);
+    assert.strictEqual(backendOnly.confidence_assessment.max_allowed_confidence, 'high');
+    console.log('15. Architecture-relative completeness (frontend-only & backend-only): PASS');
+  }
+
+  // 16. Multi-area & Full-stack completeness + per-layer metrics (discovered/eligible/inspected/skipped/truncated)
+  {
+    const multiArea = inspectRepository({
+      githubUrl: 'https://github.com/example-org/multi-area',
+      defaultBranch: 'main',
+      allFiles: [
+        'package.json',
+        'backend/index.js',
+        'backend/routes/predict.js',
+        'backend/models/Prediction.js',
+        'frontend/src/App.tsx',
+        'ai/pipeline.py',
+        'mobile/lib/main.dart',
+        'Dockerfile',
+        'tests/e2e.spec.js',
+      ],
+      sourceFiles: [
+        { path: 'package.json', content: '{"name":"multi-area"}' },
+        { path: 'backend/index.js', content: 'const app = {};' },
+        { path: 'backend/routes/predict.js', content: 'exports.predict = () => {};' },
+        { path: 'backend/models/Prediction.js', content: 'exports.Prediction = {};' },
+        { path: 'frontend/src/App.tsx', content: 'export default function App() { return <div />; }' },
+        { path: 'ai/pipeline.py', content: 'def run(): return 1' },
+        { path: 'mobile/lib/main.dart', content: 'void main() {}' },
+        { path: 'Dockerfile', content: 'FROM node:20-alpine' },
+        { path: 'tests/e2e.spec.js', content: 'test("e2e", () => {});' },
+      ],
+    });
+
+    assert.strictEqual(multiArea.architecture_profile.architecture_type, 'multi_area');
+    assert.strictEqual(multiArea.inspection_metrics.total_discovered_files, 9);
+    assert.strictEqual(multiArea.inspection_metrics.eligible_files, 9);
+    assert.strictEqual(multiArea.inspection_metrics.inspected_files, 9);
+    assert.strictEqual(multiArea.inspection_metrics.skipped_files, 0);
+    assert.strictEqual(multiArea.inspection_metrics.per_layer.ai_ml.inspected, 1);
+    assert.strictEqual(multiArea.inspection_metrics.per_layer.mobile.inspected, 1);
+    assert.strictEqual(multiArea.inspection_metrics.per_layer.devops.inspected, 1);
+    assert.strictEqual(multiArea.confidence_assessment.max_allowed_confidence, 'high');
+
+    // Full-stack where database & testing were discovered but NOT inspected -> missing_expected_evidence & ceiling
+    const partialFullStack = inspectRepository({
+      githubUrl: 'https://github.com/example-org/partial-fs',
+      defaultBranch: 'main',
+      allFiles: [
+        'package.json',
+        'backend/index.js',
+        'backend/routes/items.js',
+        'backend/models/Item.js',
+        'frontend/src/App.tsx',
+        'tests/items.test.js',
+      ],
+      sourceFiles: [
+        { path: 'package.json', content: '{"name":"partial-fs"}' },
+        { path: 'backend/index.js', content: 'const app = {};' },
+        { path: 'backend/routes/items.js', content: 'exports.list = () => [];' },
+        { path: 'frontend/src/App.tsx', content: 'export default function App() { return <div />; }' },
+      ],
+    });
+
+    assert.strictEqual(partialFullStack.architecture_profile.architecture_type, 'full_stack');
+    assert(partialFullStack.architecture_profile.missing_evidence_layers.includes('database'));
+    assert(partialFullStack.architecture_profile.missing_evidence_layers.includes('testing'));
+    assert.strictEqual(partialFullStack.inspection_metrics.per_layer.database.status, 'missing_expected_evidence');
+    assert.strictEqual(partialFullStack.inspection_metrics.per_layer.database.eligible, 1);
+    assert.strictEqual(partialFullStack.inspection_metrics.per_layer.database.inspected, 0);
+    assert.strictEqual(partialFullStack.inspection_metrics.per_layer.database.skipped, 1);
+    assert(partialFullStack.architecture_profile.omitted_important_files.some((f) => f.path === 'backend/models/Item.js'));
+    assert.notStrictEqual(partialFullStack.confidence_assessment.max_allowed_confidence, 'high');
+    assert(partialFullStack.inspection_limitations.some((l) => /database/i.test(l)));
+    console.log('16. Multi-area & full-stack per-layer metrics and missing vs not_applicable: PASS');
+  }
+
+  // 17. Large repo inspection limits, important files skipped, and heavy truncation confidence ceilings
+  {
+    const manyFiles = [
+      'package.json',
+      'backend/index.js',
+      ...Array.from({ length: 18 }, (_, i) => `backend/controllers/c${i}.js`),
+      'backend/models/Order.js',
+      'frontend/src/App.tsx',
+      'node_modules/pkg/index.js',
+    ];
+    const largePartial = inspectRepository({
+      githubUrl: 'https://github.com/example-org/large-repo',
+      defaultBranch: 'main',
+      allFiles: manyFiles,
+      sourceFiles: [
+        { path: 'package.json', content: '{"name":"large-repo"}' },
+        { path: 'backend/index.js', content: 'const express = require("express");' },
+        { path: 'frontend/src/App.tsx', content: 'export default function App() { return <div />; }' },
+      ],
+    });
+
+    assert.strictEqual(largePartial.inspection_metrics.total_discovered_files, 23);
+    assert.strictEqual(largePartial.inspection_metrics.eligible_files, 22);
+    assert.strictEqual(largePartial.inspection_metrics.inspected_files, 3);
+    assert.strictEqual(largePartial.inspection_metrics.skipped_breakdown.budget_limit, 19);
+    assert.strictEqual(largePartial.inspection_metrics.skipped_breakdown.artifacts_or_unsupported, 1);
+    assert.strictEqual(largePartial.inspection_completeness.status, 'partial');
+    assert.strictEqual(largePartial.confidence_assessment.max_allowed_confidence, 'low');
+    assert.strictEqual(largePartial.confidence_assessment.evidence_quality, 'limited');
+
+    // Heavily truncated inspected files (>=75% truncated) cap confidence at low
+    const heavilyTruncated = inspectRepository({
+      githubUrl: 'https://github.com/example-org/trunc-repo',
+      defaultBranch: 'main',
+      allFiles: ['backend/a.js', 'backend/b.js', 'backend/c.js', 'backend/d.js'],
+      sourceFiles: [
+        { path: 'backend/a.js', content: 'const a=1;\n/* ... [truncated middle section to fit analysis budget] ... */\nconst z=2;' },
+        { path: 'backend/b.js', content: 'const a=1;\n/* ... [truncated middle section to fit analysis budget] ... */\nconst z=2;' },
+        { path: 'backend/c.js', content: 'const a=1;\n/* ... [truncated middle section to fit analysis budget] ... */\nconst z=2;' },
+        { path: 'backend/d.js', content: 'const ok = true;' },
+      ],
+    });
+
+    assert.strictEqual(heavilyTruncated.inspection_metrics.truncated_files, 3);
+    assert.strictEqual(heavilyTruncated.inspection_metrics.per_layer.backend.truncated, 3);
+    assert.strictEqual(heavilyTruncated.confidence_assessment.max_allowed_confidence, 'low');
+    console.log('17. Large repo limits, skipped important files, and truncation ceilings: PASS');
+  }
+
+  // 18. Regression: secret exclusions alone do not cap High confidence; small complete utility vs incomplete small repo
+  {
+    // 18a. Repo with properly excluded .env, credentials.json, and private key but otherwise complete inspection
+    const cleanWithSecrets = inspectRepository({
+      githubUrl: 'https://github.com/example-org/secret-hygiene-app',
+      defaultBranch: 'main',
+      allFiles: [
+        '.env',
+        'config/credentials.json',
+        'certs/server.key',
+        'package.json',
+        'backend/index.js',
+        'backend/routes/health.js',
+      ],
+      sourceFiles: [
+        { path: '.env', content: 'API_KEY=secret_placeholder_never_expose' },
+        { path: 'certs/server.key', content: 'PRIVATE_KEY_MATERIAL_STUB' },
+        { path: 'package.json', content: '{"name":"secret-hygiene-app"}' },
+        { path: 'backend/index.js', content: 'const express = require("express"); module.exports = express();' },
+        { path: 'backend/routes/health.js', content: 'exports.health = (req, res) => res.json({ ok: true });' },
+      ],
+    });
+
+    assert.strictEqual(cleanWithSecrets.inspection.inspection_status, 'completed');
+    assert.strictEqual(cleanWithSecrets.inspection_completeness.status, 'complete');
+    assert.strictEqual(cleanWithSecrets.inspection_metrics.skipped_breakdown.sensitive_file_excluded, 3);
+    assert.strictEqual(cleanWithSecrets.inspection_metrics.skipped_breakdown.secret_content_excluded, 0);
+    assert.strictEqual(cleanWithSecrets.confidence_assessment.max_allowed_confidence, 'high');
+    assert(cleanWithSecrets.inspection_limitations.some((l) => /sensitive/i.test(l)));
+
+    // 18b. If an eligible implementation file has embedded secret content and is withheld, confidence caps below high
+    const secretInCode = inspectRepository({
+      githubUrl: 'https://github.com/example-org/leaky-code-app',
+      defaultBranch: 'main',
+      allFiles: ['package.json', 'backend/index.js', 'backend/routes/auth.js'],
+      sourceFiles: [
+        { path: 'package.json', content: '{"name":"leaky-code-app"}' },
+        { path: 'backend/index.js', content: 'const app = {};' },
+        { path: 'backend/routes/auth.js', content: 'const key = "gsk_syntheticSecretInSource1234567890ab";' },
+      ],
+    });
+    assert.strictEqual(secretInCode.inspection_metrics.skipped_breakdown.secret_content_excluded, 1);
+    assert.strictEqual(secretInCode.confidence_assessment.max_allowed_confidence, 'medium');
+
+    // 18c. Small single-file utility/library with complete inspection qualifies for High confidence
+    const smallUtility = inspectRepository({
+      githubUrl: 'https://github.com/example-org/slugify-util',
+      defaultBranch: 'main',
+      readme: '# Slugify Utility\nConverts strings into URL-safe slugs.',
+      allFiles: ['README.md', 'package.json', 'src/slugify.js'],
+      sourceFiles: [
+        { path: 'package.json', content: '{"name":"slugify-util","version":"1.0.0"}' },
+        { path: 'src/slugify.js', content: 'exports.slugify = (s) => String(s).toLowerCase().trim().replace(/\\s+/g, "-");' },
+      ],
+    });
+
+    assert.strictEqual(smallUtility.architecture_profile.architecture_type, 'general_or_library');
+    assert.strictEqual(smallUtility.inspection_completeness.status, 'complete');
+    assert.strictEqual(smallUtility.inspection_completeness.eligible_file_coverage_percentage, 100);
+    assert.strictEqual(smallUtility.confidence_assessment.max_allowed_confidence, 'high');
+
+    // 18d. Genuinely incomplete small repository (missing implementation files / layers) receives Low confidence
+    const incompleteSmall = inspectRepository({
+      githubUrl: 'https://github.com/example-org/incomplete-small-app',
+      defaultBranch: 'main',
+      readme: '# Small App',
+      allFiles: ['README.md', 'package.json', 'src/index.js', 'src/routes/api.js'],
+      sourceFiles: [
+        { path: 'package.json', content: '{"name":"incomplete-small-app"}' },
+      ],
+    });
+
+    assert.strictEqual(incompleteSmall.inspection_metrics.inspected_implementation_files, 0);
+    assert.strictEqual(incompleteSmall.inspection_completeness.status, 'partial');
+    assert.strictEqual(incompleteSmall.confidence_assessment.max_allowed_confidence, 'low');
+    assert.strictEqual(incompleteSmall.confidence_assessment.evidence_quality, 'limited');
+    console.log('18. Regression (secret exclusions without false cap, small complete utility, genuinely incomplete small repo): PASS');
   }
 
   console.log('ALL REPO INSPECTOR TESTS PASSED');

@@ -435,6 +435,55 @@ function runTests() {
     console.log('11. Existing project IDs, metadata, timestamps, and list adaptation preserved: PASS');
   }
 
+  // 12 & 13. Step 4: existing 17-key v1 records vs enriched v1 records with project_understanding & inspection metadata
+  {
+    const baseV1Record = {
+      _id: 'v1-old-17',
+      projectName: 'OldV1Proj',
+      githubUrl: 'https://github.com/example-org/old-v1',
+      evaluation: buildSampleV1Evaluation(),
+      overallScore: 78,
+    };
+    const adaptedOldV1 = adaptEvaluation(baseV1Record);
+    assert.strictEqual(adaptedOldV1.format, 'v1');
+    assert.strictEqual(adaptedOldV1.v1_evaluation.project_understanding, undefined);
+    assert(adaptedOldV1.unavailable_fields.includes('project_understanding'));
+    assert(adaptedOldV1.unavailable_fields.includes('inspection_completeness'));
+    assert(adaptedOldV1.compatibility_notes.some((n) => n.includes('project_understanding')));
+
+    const enrichedV1Eval = {
+      ...buildSampleV1Evaluation(),
+      project_understanding: {
+        project_name: 'NewV1Proj',
+        project_purpose: 'Evaluates API endpoints.',
+        problem_solved: 'Structured validation.',
+        intended_users: 'Backend developers',
+        project_type: 'Backend API',
+        architecture_summary: 'Express controller/service architecture.',
+        key_features: [],
+        technologies: [],
+        component_interactions: [],
+        implementation_evidence: [],
+        unverified_claims: [],
+      },
+      inspection_metrics: { total_discovered_files: 6, eligible_files: 5, inspected_files: 5 },
+      architecture_profile: { architecture_type: 'backend_only', detected_layers: ['backend'] },
+      inspection_completeness: { status: 'complete', layer_coverage_percentage: 100 },
+      confidence_assessment: { level: 'high', max_allowed_confidence: 'high' },
+    };
+    const adaptedEnrichedV1 = adaptEvaluation({
+      _id: 'v1-enriched-1',
+      projectName: 'NewV1Proj',
+      evaluation: enrichedV1Eval,
+    });
+    assert.strictEqual(adaptedEnrichedV1.format, 'v1');
+    assert.strictEqual(adaptedEnrichedV1.v1_evaluation.project_understanding.project_name, 'NewV1Proj');
+    assert.strictEqual(adaptedEnrichedV1.v1_evaluation.architecture_profile.architecture_type, 'backend_only');
+    assert.strictEqual(adaptedEnrichedV1.unavailable_fields.includes('project_understanding'), false);
+    assert.strictEqual(adaptedEnrichedV1.compatibility_notes.length, 0);
+    console.log('12 & 13. Step 4 17-key v1 vs enriched v1 adapter compatibility: PASS');
+  }
+
   console.log('ALL LEGACY ADAPTER TESTS PASSED');
 }
 

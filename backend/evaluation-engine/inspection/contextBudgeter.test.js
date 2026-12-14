@@ -105,41 +105,39 @@ function runTests() {
     console.log('2. README prioritization without starving source files: PASS');
   }
 
-  // 3. Role-aware file selection (Frontend vs Backend vs AI/ML)
+  // 3. Role-independent file selection across different target roles (metadata preserved cleanly)
   {
-    const insp = inspectRepository({
-      readme: '# Polyglot App',
-      sourceFiles: [
-        { path: 'frontend/src/components/Form.jsx', content: 'export function Form() { return <form><input /></form>; }' },
-        { path: 'frontend/src/components/Chart.jsx', content: 'export function Chart() { return <canvas />; }' },
-        { path: 'frontend/src/hooks/useAuth.js', content: 'export function useAuth() { return { user: null }; }' },
-        { path: 'backend/models/Order.js', content: 'const schema = { total: Number }; module.exports = schema;' },
-        { path: 'backend/services/paymentService.js', content: 'exports.charge = async (amt) => ({ amt });' },
-        { path: 'backend/ai/promptBuilder.py', content: 'def build_prompt(repo): return f"Analyze {repo}"' },
-      ],
-    });
+    const insp = makeSyntheticInspection();
 
-    const fe = buildContextBudget(insp, { targetRole: 'Frontend Developer', maxFiles: 3 });
-    const be = buildContextBudget(insp, { targetRole: 'Backend Developer', maxFiles: 3 });
-    const ai = buildContextBudget(insp, { targetRole: 'AI/ML Developer', maxFiles: 3 });
+    const noRole = buildContextBudget(insp);
+    const fe = buildContextBudget(insp, { targetRole: 'Frontend Developer', tier: 'compact-sample' });
+    const be = buildContextBudget(insp, { targetRole: 'Backend Developer', tier: 'compact-sample' });
+    const ai = buildContextBudget(insp, { targetRole: 'AI/ML Developer', tier: 'compact-sample' });
+    const fs = buildContextBudget(insp, { targetRole: 'Full Stack Developer', tier: 'compact-sample' });
 
-    assert(fe.selected_files.some((f) => f.path.startsWith('frontend/')));
-    assert(be.selected_files.some((f) => f.path.startsWith('backend/models/') || f.path.startsWith('backend/services/')));
-    assert(ai.selected_files.some((f) => f.path === 'backend/ai/promptBuilder.py'));
+    // Identical repository + budget tier produces identical selected files regardless of targetRole
+    assert.deepStrictEqual(fe.selected_files, be.selected_files);
+    assert.deepStrictEqual(be.selected_files, ai.selected_files);
+    assert.deepStrictEqual(ai.selected_files, fs.selected_files);
+    assert.deepStrictEqual(fe.omitted_files, be.omitted_files);
+
+    // targetRole stays preserved as evaluation metadata without controlling file selection
+    assert.strictEqual(noRole.coverage_and_limitations.target_role, null);
     assert.strictEqual(fe.coverage_and_limitations.target_role, 'Frontend Developer');
-    assert.strictEqual(fe.coverage_and_limitations.role_selection_mode, 'role_aware');
-    console.log('3. Role-aware file selection: PASS');
+    assert.strictEqual(be.ai_context.role_context.target_role, 'Backend Developer');
+    assert.strictEqual(fe.coverage_and_limitations.role_selection_mode, 'role_independent');
+    console.log('3. Role-independent file selection across target roles: PASS');
   }
 
-  // 4. Balanced selection when no role is supplied
+  // 4. Default null role metadata preserved cleanly
   {
     const insp = makeSyntheticInspection();
     const res = buildContextBudget(insp);
     assert.strictEqual(res.coverage_and_limitations.target_role, null);
-    assert.strictEqual(res.coverage_and_limitations.role_selection_mode, 'balanced');
+    assert.strictEqual(res.coverage_and_limitations.role_selection_mode, 'role_independent');
     assert.strictEqual(res.ai_context.role_context.target_role, null);
-    assert.strictEqual(res.ai_context.role_context.role_selection_mode, 'balanced');
-    console.log('4. Balanced selection when no role supplied: PASS');
+    assert.strictEqual(res.ai_context.role_context.role_selection_mode, 'role_independent');
+    console.log('4. Null target role metadata preserved: PASS');
   }
 
   // 5 & 6. Trusted-path enforcement & excluded file rejection
@@ -322,6 +320,200 @@ function runTests() {
     const runB = buildContextBudget(insp, { targetRole: 'Full Stack Developer', tier: 'compact-sample' });
     assert.deepStrictEqual(runA, runB);
     console.log('14. Deterministic selection for identical inputs: PASS');
+  }
+
+  // 15. Cross-layer preservation (frontend, backend, database, testing, AI/ML, mobile, DevOps) & anti-crowding
+  {
+    const multiLayerInsp = inspectRepository({
+      githubUrl: 'https://github.com/example-org/polyglot-platform',
+      defaultBranch: 'main',
+      readme: '# Polyglot Platform\nWeb + AI + Mobile + Docker.',
+      allFiles: [
+        'package.json',
+        'backend/index.js',
+        'backend/middleware/authMiddleware.js',
+        ...Array.from({ length: 5 }, (_, i) => `backend/routes/r${i}.js`),
+        'backend/models/User.js',
+        'frontend/src/App.tsx',
+        'ai/pipeline.py',
+        'mobile/lib/main.dart',
+        'Dockerfile',
+        'tests/e2e.test.js',
+      ],
+      sourceFiles: [
+        { path: 'package.json', content: '{"name":"polyglot-platform"}' },
+        { path: 'backend/index.js', content: 'const express = require("express"); module.exports = express();' },
+        { path: 'backend/middleware/authMiddleware.js', content: 'exports.protect = (req, res, next) => next();' },
+        ...Array.from({ length: 5 }, (_, i) => ({
+          path: `backend/routes/r${i}.js`,
+          content: `exports.handler${i} = (req, res) => res.json({ route: ${i} });`,
+        })),
+        { path: 'backend/models/User.js', content: 'module.exports = { schema: "User" };' },
+        { path: 'frontend/src/App.tsx', content: 'export default function App() { return <main />; }' },
+        { path: 'ai/pipeline.py', content: 'def infer(x): return x' },
+        { path: 'mobile/lib/main.dart', content: 'void main() {}' },
+        { path: 'Dockerfile', content: 'FROM node:20-alpine' },
+        { path: 'tests/e2e.test.js', content: 'test("e2e", () => {});' },
+      ],
+    });
+
+    // Even when restricted to 10 files (fewer than 14 total source files) under Frontend Developer role,
+    // all key layers remain represented and important files are preserved
+    const budgeted = buildContextBudget(multiLayerInsp, {
+      targetRole: 'Frontend Developer',
+      maxFiles: 10,
+    });
+
+    const layers = new Set(budgeted.coverage_and_limitations.layers_represented);
+    for (const expectedLayer of [
+      'manifests',
+      'backend',
+      'frontend',
+      'api',
+      'database',
+      'testing',
+      'ai_ml',
+      'mobile',
+      'devops',
+    ]) {
+      assert(layers.has(expectedLayer), `Expected layer "${expectedLayer}" to be preserved`);
+    }
+
+    // Important entry & auth files retained while extra excess routes are transparently omitted by layer
+    assert(budgeted.selected_file_paths.includes('backend/index.js'));
+    assert(budgeted.selected_file_paths.includes('backend/middleware/authMiddleware.js'));
+    assert(budgeted.omitted_files_by_layer.api.length >= 1);
+    assert(budgeted.omitted_files.some((o) => o.reason_code === 'lower_relevance'));
+    assert.strictEqual(
+      budgeted.ai_context.source_files.some((f) =>
+        budgeted.coverage_and_limitations.omitted_files_not_ai_inspected.includes(f.path)
+      ),
+      false,
+      'Omitted files must never appear inside ai_context.source_files'
+    );
+    console.log('15. Cross-layer preservation, anti-crowding, and transparent per-layer omissions: PASS');
+  }
+
+  // 16. Inspection metadata forwarding and Groq budget tier limits respected
+  {
+    const insp = makeSyntheticInspection();
+    const res = buildContextBudget(insp, {
+      targetRole: 'Backend Developer',
+      tier: 'focused-sample',
+    });
+
+    assert.deepStrictEqual(res.inspection_metrics, insp.inspection_metrics);
+    assert.deepStrictEqual(res.architecture_profile, insp.architecture_profile);
+    assert.deepStrictEqual(res.inspection_completeness, insp.inspection_completeness);
+    assert.deepStrictEqual(res.confidence_assessment, insp.confidence_assessment);
+    assert(Array.isArray(res.inspection_limitations) && res.inspection_limitations.length > 0);
+    assert(res.selected_files.length <= res.budget.limits.max_files);
+    assert(res.character_counts.selected_total_chars <= 3500);
+    assert.strictEqual(res.budget.limits.max_total_chars, 3500);
+    assert(res.budget.estimated_tokens.selected_estimated_tokens <= res.budget.estimated_tokens.max_estimated_tokens);
+    console.log('16. Inspection metadata forwarding and Groq tier limits preserved: PASS');
+  }
+
+  // 17. Task 1 & 2: optimized focused-sample packing across all layers within unchanged 3500-char limit + stage metrics
+  {
+    const hugeBody = (label) =>
+      `// ${label}\n` + `function work_${label}(x) { return x; }\n`.repeat(55) + `\nmodule.exports = { work_${label} };`;
+
+    const multiAreaHugeInsp = inspectRepository({
+      githubUrl: 'https://github.com/example-org/projectlens-style',
+      defaultBranch: 'main',
+      readme: '# ProjectLens\n' + 'README claim that dashboard analytics exist.\n'.repeat(30),
+      allFiles: [
+        'README.md',
+        'package.json',
+        'backend/index.js',
+        'backend/controllers/projectController.js',
+        'backend/models/ProjectResult.js',
+        'backend/middleware/authMiddleware.js',
+        'backend/evaluation-engine/prompts/promptBuilder.js',
+        'backend/controllers/projectController.test.js',
+        'frontend/src/app/dashboard/page.tsx',
+        'Dockerfile',
+        'backend/routes/extraRoute.js',
+      ],
+      sourceFiles: [
+        { path: 'package.json', content: '{"name":"projectlens","dependencies":{"express":"^4.19.0","next":"16.2.4"}}' },
+        { path: 'backend/index.js', content: hugeBody('backend_index') },
+        { path: 'backend/controllers/projectController.js', content: hugeBody('project_controller') },
+        { path: 'backend/models/ProjectResult.js', content: hugeBody('project_model') },
+        { path: 'backend/middleware/authMiddleware.js', content: hugeBody('auth_middleware') },
+        { path: 'backend/evaluation-engine/prompts/promptBuilder.js', content: hugeBody('prompt_builder') },
+        { path: 'backend/controllers/projectController.test.js', content: hugeBody('controller_test') },
+        { path: 'frontend/src/app/dashboard/page.tsx', content: hugeBody('dashboard_page') },
+        { path: 'Dockerfile', content: 'FROM node:20-alpine\nWORKDIR /app\nCMD ["node","index.js"]' },
+        { path: 'backend/routes/extraRoute.js', content: hugeBody('extra_route') },
+      ],
+    });
+
+    const feFocused = buildContextBudget(multiAreaHugeInsp, {
+      targetRole: 'Frontend Developer',
+      tier: 'focused-sample',
+    });
+    const beFocused = buildContextBudget(multiAreaHugeInsp, {
+      targetRole: 'Backend Developer',
+      tier: 'focused-sample',
+    });
+    const nullFocused = buildContextBudget(multiAreaHugeInsp, {
+      targetRole: null,
+      tier: 'focused-sample',
+    });
+
+    // Role-independent deterministic selection
+    assert.deepStrictEqual(feFocused.selected_file_paths, beFocused.selected_file_paths);
+    assert.deepStrictEqual(beFocused.selected_file_paths, nullFocused.selected_file_paths);
+
+    // Unchanged Groq character & token ceilings
+    assert.strictEqual(feFocused.budget.limits.max_total_chars, 3500);
+    assert(feFocused.character_counts.selected_total_chars <= 3500);
+    assert(feFocused.readme.selected_chars <= 450);
+
+    // Preserves every detected implementation layer instead of starving after 4 large files
+    const layers = new Set(feFocused.coverage_and_limitations.layers_represented);
+    for (const expectedLayer of [
+      'manifests',
+      'backend',
+      'frontend',
+      'api',
+      'database',
+      'testing',
+      'ai_ml',
+      'devops',
+    ]) {
+      assert(layers.has(expectedLayer), `Expected layer "${expectedLayer}" in focused-sample`);
+    }
+    assert(feFocused.selected_file_paths.length >= 8);
+    assert.strictEqual(feFocused.coverage_and_limitations.readme_claims_kept_separate_from_code_evidence, true);
+
+    // Large core files were excerpted usefully with truncation reasons recorded
+    const truncatedEntry = feFocused.selected_files.find(
+      (f) => f.path === 'backend/controllers/projectController.js'
+    );
+    if (truncatedEntry) {
+      assert.strictEqual(truncatedEntry.truncated, true);
+      assert(truncatedEntry.selected_chars >= 250);
+      assert(truncatedEntry.truncation_reason);
+    }
+
+    // Stage metrics separate repository-inspected from supplied-to-Groq and omitted-before-AI
+    assert.strictEqual(
+      feFocused.stage_metrics.repository_inspected_files,
+      multiAreaHugeInsp.inspection_metrics.inspected_files
+    );
+    assert.strictEqual(
+      feFocused.stage_metrics.files_supplied_to_groq,
+      feFocused.selected_files.length + (feFocused.readme.included ? 1 : 0)
+    );
+    assert.strictEqual(
+      feFocused.stage_metrics.files_omitted_before_ai,
+      feFocused.omitted_files.length
+    );
+    assert.strictEqual(feFocused.stage_metrics.ai_inspected_evidence_files, null);
+    console.log('17. Task 1 & 2 focused-sample multi-layer packing, excerpts, and stage metrics: PASS');
   }
 
   console.log('ALL CONTEXT BUDGETER TESTS PASSED');

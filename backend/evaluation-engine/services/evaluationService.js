@@ -16,14 +16,21 @@
 
 const {
   VERSIONS,
+  EVIDENCE_QUALITY_LEVELS,
   isValidTargetRole,
   resolveExperienceContext,
 } = require('../config/rubricConfig');
 
 const {
   inspectGithubRepository: defaultInspectGithubRepository,
+  normalizeRepoPath,
   redactAllSecrets,
 } = require('../inspection/repoInspector');
+
+const {
+  ALL_ASSESSOR_LAYERS,
+  classifyAssessorLayer,
+} = require('../inspection/completenessAssessor');
 
 const {
   buildContextBudget: defaultBuildContextBudget,
@@ -31,9 +38,17 @@ const {
 
 const {
   buildEvaluationPrompt: defaultBuildEvaluationPrompt,
+  buildCompactRepairUserContext: defaultBuildCompactRepairUserContext,
 } = require('../prompts/promptBuilder');
 
 const {
+  estimateTokensFromChars,
+} = require('../inspection/contextBudgeter');
+
+const {
+  TOP_LEVEL_KEYS,
+  AI_EXTENDED_KEYS,
+  CONFIDENCE_RANK,
   validateEvaluationOutput: defaultValidateEvaluationOutput,
   redactSecrets,
 } = require('../validators/evaluationValidator');
@@ -45,10 +60,16 @@ const {
 const {
   getGroqClient: defaultGetGroqClient,
   getGroqModel: defaultGetGroqModel,
+  classifyGroqLimitError,
+  extractRateLimitInfo,
+  formatDurationHuman,
   PAYLOAD_TIERS,
 } = require('../../utils/aiHelper');
 
 const MAX_VALIDATION_REPAIR_ATTEMPTS = 1;
+const MAX_TPM_RETRIES = 2;
+const DEFAULT_TPM_RETRY_BASE_DELAY_MS = 1000;
+const MAX_TPM_RETRY_DELAY_MS = 15000;
 
 function sanitizeServiceText(text) {
   if (typeof text !== 'string' || !text) return 'Unknown error';
@@ -85,60 +106,285 @@ function isValidGithubRepoUrl(url) {
   }
 }
 
-function isPayloadOrContextError(error) {
-  if (!error) return false;
-  const status = error.statusCode || error.status || error.response?.status;
-  const errorCode = error.code || error.error?.code;
-  const msg = sanitizeServiceText(error.message || '');
-  return (
-    status === 413 ||
-    errorCode === 'context_length_exceeded' ||
-    errorCode === 'GROQ_PAYLOAD_TOO_LARGE' ||
-    /context_length_exceeded|request too large|payload too large|tokens per minute|request entity too large|TPM/i.test(
-      msg
-    )
-  );
+function extractRetryAfterMs(error, maxDelayMs = MAX_TPM_RETRY_DELAY_MS, classification = null) {
+  if (!error || typeof error !== 'object') {
+    return { delayMs: null, source: null };
+  }
+
+  if (typeof error.retryAfterMs === 'number' && Number.isFinite(error.retryAfterMs)) {
+    return {
+      delayMs: Math.min(Math.max(250, Math.ceil(error.retryAfterMs)), maxDelayMs),
+      source: 'error-property',
+    };
+  }
+
+  const info = extractRateLimitInfo(error);
+
+  if (info.retryAfterHeaderMs !== null) {
+    return {
+      delayMs: Math.min(Math.max(250, info.retryAfterHeaderMs), maxDelayMs),
+      source: 'retry-after-header',
+    };
+  }
+
+  if (classification === 'tpm_throttle' || classification === null) {
+    if (info.resetTokensMs !== null) {
+      return {
+        delayMs: Math.min(Math.max(250, info.resetTokensMs), maxDelayMs),
+        source: 'x-ratelimit-reset-tokens',
+      };
+    }
+  }
+
+  if (info.messageHintMs !== null) {
+    return {
+      delayMs: Math.min(Math.max(250, info.messageHintMs), maxDelayMs),
+      source: 'message-hint',
+    };
+  }
+
+  if (info.resetTokensMs !== null && info.resetTokensMs <= maxDelayMs) {
+    return {
+      delayMs: Math.min(Math.max(250, info.resetTokensMs), maxDelayMs),
+      source: 'x-ratelimit-reset-tokens',
+    };
+  }
+
+  if (info.resetRequestsMs !== null && info.resetRequestsMs <= maxDelayMs) {
+    return {
+      delayMs: Math.min(Math.max(250, info.resetRequestsMs), maxDelayMs),
+      source: 'x-ratelimit-reset-requests',
+    };
+  }
+
+  return { delayMs: null, source: null };
 }
 
-function mapGroqError(error, model) {
+function classifyPayloadOrContextError(error) {
+  const kind = classifyGroqLimitError(error);
+  if (kind === 'context_window') return 'context_window';
+  if (kind === 'tpm_throttle') return 'tpm_throttle';
+  return null;
+}
+
+function isPayloadOrContextError(error) {
+  const kind = classifyGroqLimitError(error);
+  if (kind === 'context_window') return true;
+  if (kind === 'tpm_throttle') {
+    return extractRateLimitInfo(error).isPayloadTooLarge;
+  }
+  return false;
+}
+
+function sanitizeDiagnosticField(value, maxLength = 120) {
+  if (value === null || value === undefined) return null;
+  const raw = String(value).trim();
+  if (!raw) return null;
+  let cleaned = sanitizeServiceText(raw);
+  cleaned = cleaned
+    .replace(/\bBearer\s+\S+/gi, 'Bearer [REDACTED_SECRET]')
+    .replace(
+      /\b(authorization|x-api-key|api[-_ ]?key)\s*[:=]\s*["']?[^\s,;]+/gi,
+      '$1=[REDACTED_SECRET]'
+    );
+  if (cleaned.length > maxLength) {
+    return `${cleaned.slice(0, maxLength)}...`;
+  }
+  return cleaned;
+}
+
+function extractGroqErrorDiagnostics(error) {
+  if (!error || typeof error !== 'object') {
+    return {
+      status: null,
+      code: null,
+      type: null,
+      message: null,
+      retry_after: null,
+      x_ratelimit_limit_tokens: null,
+      x_ratelimit_remaining_tokens: null,
+      x_ratelimit_reset_tokens: null,
+      x_ratelimit_limit_requests: null,
+      x_ratelimit_remaining_requests: null,
+      x_ratelimit_reset_requests: null,
+      classification: null,
+    };
+  }
+
+  const rawStatus = error?.statusCode ?? error?.status ?? error?.response?.status;
+  const status = typeof rawStatus === 'number' && Number.isFinite(rawStatus) ? rawStatus : null;
+  const rawMessage =
+    typeof error?.message === 'string' && error.message
+      ? error.message
+      : typeof error?.error?.message === 'string'
+        ? error.error.message
+        : null;
+  const rateInfo = extractRateLimitInfo(error);
+
+  return {
+    status,
+    code: sanitizeDiagnosticField(error?.code || error?.error?.code, 80),
+    type: sanitizeDiagnosticField(error?.type || error?.error?.type, 80),
+    message: sanitizeDiagnosticField(rawMessage, 400),
+    retry_after: sanitizeDiagnosticField(rateInfo.retryAfter, 64),
+    x_ratelimit_limit_tokens: sanitizeDiagnosticField(rateInfo.limitTokens, 64),
+    x_ratelimit_remaining_tokens: sanitizeDiagnosticField(rateInfo.remainingTokens, 64),
+    x_ratelimit_reset_tokens: sanitizeDiagnosticField(rateInfo.resetTokens, 64),
+    x_ratelimit_limit_requests: sanitizeDiagnosticField(rateInfo.limitRequests, 64),
+    x_ratelimit_remaining_requests: sanitizeDiagnosticField(rateInfo.remainingRequests, 64),
+    x_ratelimit_reset_requests: sanitizeDiagnosticField(rateInfo.resetRequests, 64),
+    classification: classifyGroqLimitError(error),
+  };
+}
+
+function mapGroqError(error, model, telemetry = null, logFn = console.error) {
   if (error && error.name === 'EvaluationServiceError') {
     return error;
   }
 
+  const diagnostics = extractGroqErrorDiagnostics(error);
+  const logError = typeof logFn === 'function' ? logFn : console.error;
+  logError(
+    '[Groq Error Diagnostics]',
+    JSON.stringify({
+      model: typeof model === 'string' ? model : null,
+      ...diagnostics,
+    })
+  );
+
+  const buildMappedError = (message, statusCode, code, extraDetails = null, limitType = null) => {
+    const mergedDetails = {
+      ...(extraDetails || {}),
+      ...(telemetry || {}),
+      groq_diagnostics: diagnostics,
+    };
+    const err = createEvaluationServiceError(message, statusCode, code, mergedDetails);
+    if (limitType) {
+      err.limitType = limitType;
+    }
+    return err;
+  };
+
   const safeMessage = sanitizeServiceText(error?.message || 'Groq API request failed.');
   const status = error?.statusCode || error?.status || error?.response?.status;
   const errorCode = error?.code || error?.error?.code;
-  const errorType = error?.type || error?.error?.type;
+  const detailedLimit = diagnostics.classification;
+  const rateInfo = extractRateLimitInfo(error);
 
   if (status === 401 || errorCode === 'GROQ_INVALID_KEY') {
-    return createEvaluationServiceError(
+    return buildMappedError(
       'Groq API authentication failed (401). Please verify backend GROQ_API_KEY configuration.',
       502,
       'GROQ_INVALID_KEY'
     );
   }
 
-  if (isPayloadOrContextError(error)) {
-    return createEvaluationServiceError(
-      'Repository evaluation prompt exceeded Groq context or payload size limits.',
-      413,
-      'GROQ_PAYLOAD_TOO_LARGE'
+  if (detailedLimit === 'billing_quota') {
+    return buildMappedError(
+      'Groq account billing or credit quota exhausted (429). Check your Groq account billing and usage credits.',
+      429,
+      'GROQ_QUOTA_EXCEEDED',
+      { limit_type: 'billing_quota' },
+      'billing_quota'
     );
   }
 
-  if (status === 429 || errorCode === 'GROQ_RATE_LIMIT' || errorCode === 'GROQ_QUOTA_EXCEEDED') {
-    const isQuota =
-      errorCode === 'insufficient_quota' ||
-      errorCode === 'GROQ_QUOTA_EXCEEDED' ||
-      errorType === 'insufficient_quota' ||
-      /quota|credit|billing/i.test(safeMessage);
+  if (detailedLimit === 'context_window') {
+    return buildMappedError(
+      `Repository evaluation prompt exceeded Groq model context-window limits (${model}). Reduce file scope or inspect smaller slices.`,
+      413,
+      'GROQ_PAYLOAD_TOO_LARGE',
+      { limit_type: 'context_window' },
+      'context_window'
+    );
+  }
 
-    return createEvaluationServiceError(
-      isQuota
-        ? 'Groq API quota exceeded (429). Check account usage limits.'
-        : 'Groq API rate limit exceeded (429). Please retry later.',
+  if (detailedLimit === 'tpd_limit') {
+    const resetMs = rateInfo.resetTokensMs ?? rateInfo.retryAfterHeaderMs ?? rateInfo.messageHintMs;
+    const resetHuman = formatDurationHuman(resetMs);
+    const resetNote = resetHuman
+      ? ` Wait ~${resetHuman} for the daily token window to reset.`
+      : ' Wait for the daily token quota window to reset before retrying.';
+    return buildMappedError(
+      `Groq daily token limit (TPD) reached (429) for ${model}.${resetNote}`,
       429,
-      isQuota ? 'GROQ_QUOTA_EXCEEDED' : 'GROQ_RATE_LIMIT'
+      'GROQ_TPD_LIMIT',
+      {
+        limit_type: 'tpd_limit',
+        reset_tokens: rateInfo.resetTokens,
+        reset_tokens_ms: resetMs,
+        limit_tokens: rateInfo.limitTokens,
+        remaining_tokens: rateInfo.remainingTokens,
+      },
+      'tpd_limit'
+    );
+  }
+
+  if (detailedLimit === 'rpd_limit') {
+    const resetMs = rateInfo.resetRequestsMs ?? rateInfo.retryAfterHeaderMs ?? rateInfo.messageHintMs;
+    const resetHuman = formatDurationHuman(resetMs);
+    const resetNote = resetHuman
+      ? ` Wait ~${resetHuman} for the daily request window to reset.`
+      : ' Wait for the daily request quota window to reset before retrying.';
+    return buildMappedError(
+      `Groq daily request limit (RPD) reached (429) for ${model}.${resetNote}`,
+      429,
+      'GROQ_RPD_LIMIT',
+      {
+        limit_type: 'rpd_limit',
+        reset_requests: rateInfo.resetRequests,
+        reset_requests_ms: resetMs,
+        limit_requests: rateInfo.limitRequests,
+        remaining_requests: rateInfo.remainingRequests,
+      },
+      'rpd_limit'
+    );
+  }
+
+  if (detailedLimit === 'tpm_throttle' && rateInfo.isPayloadTooLarge) {
+    return buildMappedError(
+      `Repository evaluation prompt exceeded Groq tokens-per-minute (TPM) single-request payload limits (${model}). Retry in ~60 seconds or use a model/tier with higher TPM.`,
+      413,
+      'GROQ_PAYLOAD_TOO_LARGE',
+      { limit_type: 'tpm_throttle' },
+      'tpm_throttle'
+    );
+  }
+
+  if (detailedLimit === 'tpm_throttle') {
+    const retryHint = extractRetryAfterMs(error, MAX_TPM_RETRY_DELAY_MS, 'tpm_throttle');
+    const waitText = retryHint.delayMs
+      ? ` Wait at least ${Math.ceil(retryHint.delayMs / 1000)}s before retrying.`
+      : ' Wait ~60 seconds for the tokens-per-minute (TPM) rolling window to reset before retrying.';
+    return buildMappedError(
+      `Groq TPM rate limit exceeded (429) after bounded retries.${waitText}`,
+      429,
+      'GROQ_RATE_LIMIT',
+      {
+        limit_type: 'tpm_throttle',
+        retry_after_ms: retryHint.delayMs,
+        limit_tokens: rateInfo.limitTokens,
+        remaining_tokens: rateInfo.remainingTokens,
+        reset_tokens: rateInfo.resetTokens,
+      },
+      'tpm_throttle'
+    );
+  }
+
+  if (detailedLimit === 'unknown_429' || status === 429 || errorCode === 'GROQ_RATE_LIMIT') {
+    const retryHint = extractRetryAfterMs(error, MAX_TPM_RETRY_DELAY_MS, 'unknown_429');
+    const waitText = retryHint.delayMs
+      ? ` Wait at least ${Math.ceil(retryHint.delayMs / 1000)}s before retrying.`
+      : ' Wait a moment before retrying.';
+    return buildMappedError(
+      `Groq API rate limit exceeded (429).${waitText}`,
+      429,
+      'GROQ_RATE_LIMIT',
+      {
+        limit_type: 'unknown_429',
+        retry_after_ms: retryHint.delayMs,
+      },
+      'unknown_429'
     );
   }
 
@@ -149,7 +395,7 @@ function mapGroqError(error, model) {
     errorCode === 'GROQ_MODEL_UNAVAILABLE' ||
     /decommissioned|model.*not found/i.test(safeMessage)
   ) {
-    return createEvaluationServiceError(
+    return buildMappedError(
       `Configured Groq model (${model}) is unavailable: ${safeMessage}`,
       502,
       'GROQ_MODEL_UNAVAILABLE'
@@ -165,7 +411,7 @@ function mapGroqError(error, model) {
     /network|timeout|ECONN|ENOTFOUND|fetch failed|connection error/i.test(safeMessage);
 
   if (isNetworkError) {
-    return createEvaluationServiceError(
+    return buildMappedError(
       'Network error while communicating with Groq API.',
       503,
       'GROQ_NETWORK_ERROR'
@@ -173,10 +419,10 @@ function mapGroqError(error, model) {
   }
 
   if (errorCode === 'GROQ_KEY_MISSING' || errorCode === 'GROQ_KEY_PLACEHOLDER') {
-    return createEvaluationServiceError(safeMessage, 500, errorCode);
+    return buildMappedError(safeMessage, 500, errorCode);
   }
 
-  return createEvaluationServiceError(
+  return buildMappedError(
     `Groq API error: ${safeMessage}`,
     typeof status === 'number' && status >= 500 ? 503 : 502,
     'GROQ_API_ERROR'
@@ -299,6 +545,138 @@ function normalizeParsedEvaluationPayload(parsedCandidate) {
   };
 }
 
+function collectAiInspectedEvidencePaths(evaluationObj, suppliedPaths) {
+  const suppliedSet = new Set((suppliedPaths || []).map(normalizeRepoPath).filter(Boolean));
+  const cited = new Set();
+
+  function addIfSupplied(rawPath) {
+    const norm = normalizeRepoPath(rawPath);
+    if (norm && suppliedSet.has(norm)) {
+      cited.add(norm);
+    }
+  }
+
+  if (!evaluationObj || typeof evaluationObj !== 'object') {
+    return [];
+  }
+
+  for (const fi of evaluationObj.repository_inspection?.files_inspected || []) {
+    addIfSupplied(fi?.path);
+  }
+  for (const dim of evaluationObj.dimension_scores || []) {
+    for (const ev of dim?.evidence || []) addIfSupplied(ev?.file_path);
+  }
+  for (const s of evaluationObj.strengths || []) {
+    for (const p of s?.evidence_paths || []) addIfSupplied(p);
+  }
+  for (const w of evaluationObj.weaknesses || []) {
+    for (const p of w?.evidence_paths || []) addIfSupplied(p);
+  }
+  for (const tf of evaluationObj.technical_findings || []) {
+    for (const ev of tf?.evidence || []) addIfSupplied(ev?.file_path);
+  }
+  for (const rp of evaluationObj.resume_readiness?.verified_resume_points || []) {
+    for (const p of rp?.evidence_paths || []) addIfSupplied(p);
+  }
+  const pu = evaluationObj.project_understanding || {};
+  for (const kf of pu.key_features || []) {
+    for (const p of kf?.evidence_paths || []) addIfSupplied(p);
+  }
+  for (const t of pu.technologies || []) {
+    for (const p of t?.evidence_paths || []) addIfSupplied(p);
+  }
+  for (const ie of pu.implementation_evidence || []) {
+    for (const p of ie?.evidence_paths || []) addIfSupplied(p);
+  }
+
+  return Array.from(cited).sort();
+}
+
+function buildStageSeparatedInspectionMetrics(
+  baseInspectionMetrics,
+  stageMetrics,
+  aiInspectedEvidencePaths
+) {
+  const clonedBase =
+    baseInspectionMetrics && typeof baseInspectionMetrics === 'object'
+      ? JSON.parse(JSON.stringify(baseInspectionMetrics))
+      : {};
+  const clonedStage =
+    stageMetrics && typeof stageMetrics === 'object'
+      ? JSON.parse(JSON.stringify(stageMetrics))
+      : null;
+
+  const aiLayerCounts = {};
+  for (const layer of ALL_ASSESSOR_LAYERS) {
+    aiLayerCounts[layer] = 0;
+  }
+  for (const evPath of aiInspectedEvidencePaths) {
+    const layer = classifyAssessorLayer(evPath);
+    aiLayerCounts[layer] = (aiLayerCounts[layer] || 0) + 1;
+  }
+
+  const basePerLayer = clonedBase.per_layer || {};
+  const stagePerLayer = clonedStage?.per_layer || {};
+  const mergedPerLayer = {};
+
+  for (const layer of ALL_ASSESSOR_LAYERS) {
+    const bLayer = basePerLayer[layer] || {};
+    const sLayer = stagePerLayer[layer] || {};
+    const aiCount = aiLayerCounts[layer] || 0;
+    mergedPerLayer[layer] = {
+      ...bLayer,
+      layer,
+      repository_discovered: sLayer.repository_discovered ?? bLayer.discovered ?? 0,
+      repository_eligible: sLayer.repository_eligible ?? bLayer.eligible ?? 0,
+      repository_inspected: sLayer.repository_inspected ?? bLayer.inspected ?? 0,
+      supplied_to_groq: sLayer.supplied_to_groq ?? 0,
+      ai_inspected_evidence: aiCount,
+      omitted_before_ai: sLayer.omitted_before_ai ?? bLayer.skipped ?? 0,
+      truncated_before_ai: sLayer.truncated_before_ai ?? bLayer.truncated ?? 0,
+    };
+    if (clonedStage && clonedStage.per_layer) {
+      clonedStage.per_layer[layer] = {
+        ...sLayer,
+        ai_inspected_evidence: aiCount,
+      };
+    }
+  }
+
+  const resolvedStageMetrics = {
+    repository_discovered_files:
+      clonedStage?.repository_discovered_files ?? clonedBase.total_discovered_files ?? null,
+    repository_eligible_files:
+      clonedStage?.repository_eligible_files ?? clonedBase.eligible_files ?? null,
+    repository_inspected_files:
+      clonedStage?.repository_inspected_files ?? clonedBase.inspected_files ?? null,
+    files_supplied_to_groq: clonedStage?.files_supplied_to_groq ?? null,
+    source_files_supplied_to_groq: clonedStage?.source_files_supplied_to_groq ?? null,
+    readme_supplied_to_groq: clonedStage?.readme_supplied_to_groq ?? null,
+    supplied_to_groq_paths: clonedStage?.supplied_to_groq_paths ?? [],
+    ai_inspected_evidence_files: aiInspectedEvidencePaths.length,
+    ai_inspected_evidence_paths: [...aiInspectedEvidencePaths],
+    files_omitted_before_ai: clonedStage?.files_omitted_before_ai ?? clonedBase.skipped_files ?? null,
+    files_truncated_before_ai:
+      clonedStage?.files_truncated_before_ai ?? clonedBase.truncated_files ?? null,
+    truncated_before_ai_paths:
+      clonedStage?.truncated_before_ai_paths ?? clonedBase.truncated_file_paths ?? [],
+    per_layer: mergedPerLayer,
+  };
+
+  return {
+    ...clonedBase,
+    per_layer: mergedPerLayer,
+    repository_discovered_files: resolvedStageMetrics.repository_discovered_files,
+    repository_inspected_files: resolvedStageMetrics.repository_inspected_files,
+    files_supplied_to_groq: resolvedStageMetrics.files_supplied_to_groq,
+    ai_inspected_evidence_files: resolvedStageMetrics.ai_inspected_evidence_files,
+    ai_inspected_evidence_paths: resolvedStageMetrics.ai_inspected_evidence_paths,
+    files_omitted_before_ai: resolvedStageMetrics.files_omitted_before_ai,
+    files_truncated_before_ai: resolvedStageMetrics.files_truncated_before_ai,
+    stage_metrics: resolvedStageMetrics,
+  };
+}
+
 function parseAiJsonResponse(rawContent) {
   if (rawContent !== null && typeof rawContent === 'object' && !Array.isArray(rawContent)) {
     return rawContent;
@@ -329,40 +707,196 @@ function parseAiJsonResponse(rawContent) {
   }
 }
 
-function buildRepairInstruction(failureKind, details, { truncatedByLength = false } = {}) {
-  const truncationNotice = truncatedByLength
+function enforceConfidencePolicy(parsedCandidate, backendConfidenceAssessment) {
+  if (!parsedCandidate || typeof parsedCandidate !== 'object' || Array.isArray(parsedCandidate)) {
+    return {
+      evaluation: parsedCandidate,
+      enforcement: { applied: false, action: 'none', max_allowed_confidence: null },
+    };
+  }
+
+  if (!backendConfidenceAssessment || typeof backendConfidenceAssessment !== 'object') {
+    return {
+      evaluation: parsedCandidate,
+      enforcement: { applied: false, action: 'none', max_allowed_confidence: null },
+    };
+  }
+
+  const maxAllowed = CONFIDENCE_RANK[backendConfidenceAssessment.max_allowed_confidence]
+    ? backendConfidenceAssessment.max_allowed_confidence
+    : CONFIDENCE_RANK[backendConfidenceAssessment.level]
+      ? backendConfidenceAssessment.level
+      : 'high';
+
+  const backendLevel = CONFIDENCE_RANK[backendConfidenceAssessment.level]
+    ? CONFIDENCE_RANK[backendConfidenceAssessment.level] <= CONFIDENCE_RANK[maxAllowed]
+      ? backendConfidenceAssessment.level
+      : maxAllowed
+    : maxAllowed;
+
+  const backendQuality = EVIDENCE_QUALITY_LEVELS.includes(backendConfidenceAssessment.evidence_quality)
+    ? backendConfidenceAssessment.evidence_quality
+    : backendLevel === 'high'
+      ? 'strong'
+      : backendLevel === 'medium'
+        ? 'moderate'
+        : 'limited';
+
+  const backendReason =
+    Array.isArray(backendConfidenceAssessment.reasons) && backendConfidenceAssessment.reasons.length > 0
+      ? backendConfidenceAssessment.reasons.map((r) => sanitizeServiceText(String(r))).join(' ')
+      : 'Confidence determined by backend repository inspection completeness assessment.';
+
+  const aiConfidence = parsedCandidate.evaluation_confidence;
+  const isMissingOrInvalidObj =
+    !aiConfidence || typeof aiConfidence !== 'object' || Array.isArray(aiConfidence);
+
+  if (isMissingOrInvalidObj) {
+    return {
+      evaluation: {
+        ...parsedCandidate,
+        evaluation_confidence: {
+          level: backendLevel,
+          evaluated_weight_coverage: null,
+          evidence_quality: backendQuality,
+          reason: backendReason,
+        },
+      },
+      enforcement: {
+        applied: true,
+        action: 'fallback_missing_or_invalid_object',
+        original_ai_level: null,
+        final_level: backendLevel,
+        max_allowed_confidence: maxAllowed,
+      },
+    };
+  }
+
+  const aiLevel =
+    typeof aiConfidence.level === 'string' && CONFIDENCE_RANK[aiConfidence.level]
+      ? aiConfidence.level
+      : null;
+
+  const aiQualityValid = EVIDENCE_QUALITY_LEVELS.includes(aiConfidence.evidence_quality);
+  const aiReasonValid = typeof aiConfidence.reason === 'string' && aiConfidence.reason.trim().length > 0;
+  const coverageField =
+    'evaluated_weight_coverage' in aiConfidence ? aiConfidence.evaluated_weight_coverage : null;
+
+  let finalLevel = aiLevel;
+  let action = 'accepted';
+  let finalReason = aiReasonValid ? aiConfidence.reason.trim() : backendReason;
+
+  if (!aiLevel) {
+    finalLevel = backendLevel;
+    action = 'fallback_invalid_level';
+    if (aiReasonValid && !finalReason.includes(backendReason)) {
+      finalReason = `${finalReason} Backend confidence policy applied: ${backendReason}`;
+    }
+  } else if (CONFIDENCE_RANK[aiLevel] > CONFIDENCE_RANK[maxAllowed]) {
+    finalLevel = maxAllowed;
+    action = 'clamped_to_max_allowed';
+    finalReason = aiReasonValid
+      ? `${finalReason} Capped at "${maxAllowed}" by repository inspection completeness: ${backendReason}`
+      : backendReason;
+  }
+
+  const applied =
+    action !== 'accepted' || !aiQualityValid || !aiReasonValid || !('evaluated_weight_coverage' in aiConfidence);
+
+  return {
+    evaluation: {
+      ...parsedCandidate,
+      evaluation_confidence: {
+        level: finalLevel,
+        evaluated_weight_coverage: coverageField,
+        evidence_quality: aiQualityValid ? aiConfidence.evidence_quality : backendQuality,
+        reason: finalReason,
+      },
+    },
+    enforcement: {
+      applied,
+      action,
+      original_ai_level: aiLevel,
+      final_level: finalLevel,
+      max_allowed_confidence: maxAllowed,
+    },
+  };
+}
+
+function buildRepairInstruction(
+  failureKind,
+  details,
+  { truncatedByLength = false, missingTopLevelKeys = [] } = {}
+) {
+  const requiredTopLevelKeys = [...TOP_LEVEL_KEYS, ...AI_EXTENDED_KEYS];
+  const requiredKeyTotal = requiredTopLevelKeys.length;
+  const uniqueMissingTopLevel = Array.from(
+    new Set(Array.isArray(missingTopLevelKeys) ? missingTopLevelKeys.filter(Boolean) : [])
+  );
+  const looksIncompleteOrTruncated = truncatedByLength || uniqueMissingTopLevel.length >= 2;
+
+  const truncationNotice = looksIncompleteOrTruncated
     ? [
-        'Your previous response was truncated because it reached the output token limit (finish_reason="length").',
-        'To fit within the output budget while preserving ALL 17 required top-level keys:',
-        '- Keep every assessment, description, and summary to 1 concise sentence.',
-        '- Include 1 key evidence item per evaluated dimension and limit arrays (strengths, weaknesses, findings, improvement_plan, learning_recommendations, interview_questions, resume_points) to at most 2-3 concise items.',
+        truncatedByLength
+          ? 'Your previous response was truncated because it reached the output token limit (finish_reason="length").'
+          : `Your previous response was incomplete and omitted ${uniqueMissingTopLevel.length} required top-level field(s), likely due to output budget pressure on earlier sections.`,
+        `To fit comfortably within <=2500 output tokens while finishing ALL ${requiredKeyTotal} required top-level keys:`,
+        '- Keep every assessment, summary, and problem/action sentence concise (<=12 words).',
+        '- Include 1 key evidence item per evaluated dimension and 1-2 concise items in arrays (strengths, weaknesses, technical_findings, improvement_plan, learning_recommendations, likely_questions, verified_resume_points, key_features, implementation_evidence).',
+        '- Do NOT exhaust tokens on earlier sections before completing the tail fields.',
       ]
     : [];
 
-  if (failureKind === 'INVALID_AI_JSON') {
+  const requiredKeysListLine = `Required top-level keys (${requiredKeyTotal}, ALL mandatory): ${requiredTopLevelKeys.join(', ')}.`;
+
+  const tailSchemaReminder = [
+    'Required tail & action section structures (NEVER omit these):',
+    '- improvement_plan: [{ priority: "critical|important|recommended|optional", title, problem, affected_files: [path], recommended_action, expected_outcome, related_dimensions: [dimension_id], estimated_effort: "small|medium|large" }]',
+    '- learning_recommendations: [{ topic, reason, what_to_learn, practical_exercise, related_dimension: dimension_id, priority: "critical|important|recommended|optional" }]',
+    '- interview_preparation: { likely_questions: [{ question, reason, related_files: [path], suggested_answer_points: [str], difficulty: "beginner|intermediate|advanced" }], technical_discussion_points: [str], topics_to_revise: [str] }',
+    '- resume_readiness: { status: "not_ready|developing|good|strong", summary, verified_resume_points: [{ statement, evidence_paths: [>=1 trusted path], verification_status: "verified|partially_verified" }], missing_information: [str], suggested_improvements: [str] }',
+    '- evaluation_confidence: { level: "high|medium|low", evaluated_weight_coverage: null, evidence_quality: "strong|moderate|limited", reason }',
+    '- limitations: [str]',
+  ];
+
+  if (failureKind === 'INVALID_AI_JSON' || failureKind === 'EMPTY_AI_RESPONSE') {
     return [
-      'Your previous response could not be parsed as valid JSON.',
+      failureKind === 'EMPTY_AI_RESPONSE'
+        ? 'Your previous response was empty.'
+        : 'Your previous response could not be parsed as valid JSON.',
       ...truncationNotice,
-      'Return ONLY a single strictly valid JSON object matching the projectlens-evaluation-v1 schema.',
+      'Return ONLY a single strictly valid, complete JSON object matching the projectlens-evaluation-v1 schema.',
       'Do NOT include Markdown code fences, comments, or any text outside the JSON object.',
-      'Include ALL 17 required top-level keys and ensure overall_score is null and evaluation_confidence.evaluated_weight_coverage is null.',
+      requiredKeysListLine,
+      `Include ALL ${requiredKeyTotal} required top-level keys (including project_understanding, improvement_plan, learning_recommendations, interview_preparation, resume_readiness, evaluation_confidence, limitations), with overall_score=null and evaluation_confidence.evaluated_weight_coverage=null.`,
+      ...tailSchemaReminder,
     ].join('\n');
   }
 
   const issueLines = Array.isArray(details)
     ? details
-        .slice(0, 8)
+        .slice(0, 12)
         .map((e) => `- [${e.path}] ${sanitizeServiceText(e.message)}`)
     : ['- Schema validation failed.'];
+
+  const missingSummaryLines =
+    uniqueMissingTopLevel.length > 0
+      ? [
+          `MISSING REQUIRED TOP-LEVEL FIELDS THAT MUST BE INCLUDED: ${uniqueMissingTopLevel.join(', ')}.`,
+        ]
+      : [];
 
   return [
     'Your previous JSON response failed ProjectLens v1 schema validation with these errors:',
     ...issueLines,
+    ...missingSummaryLines,
     ...(truncationNotice.length ? ['', ...truncationNotice] : []),
     '',
     'Fix ALL reported issues and return ONLY the corrected valid JSON object matching projectlens-evaluation-v1.',
+    requiredKeysListLine,
     'Rules reminder:',
-    '- Include ALL 17 top-level keys (including overall_score, strengths, weaknesses, technical_findings, improvement_plan, learning_recommendations, interview_preparation, resume_readiness, evaluation_confidence, limitations).',
+    `- Include ALL ${requiredKeyTotal} top-level keys (including project_understanding, overall_score, strengths, weaknesses, technical_findings, improvement_plan, learning_recommendations, interview_preparation, resume_readiness, evaluation_confidence, limitations) and NO backend inspection metadata keys.`,
+    '- project_understanding MUST include all 11 fields (project_name, project_purpose, problem_solved, intended_users, project_type, architecture_summary, key_features, technologies, component_interactions, implementation_evidence, unverified_claims). Implemented features, verified technologies, and implementation_evidence MUST cite only paths from Trusted Inspected File Paths (NEVER omitted or fabricated paths).',
     '- overall_score MUST be null and evaluation_confidence.evaluated_weight_coverage MUST be null.',
     '- Only cite file paths from Trusted Inspected File Paths.',
     '- Use null line numbers when unavailable.',
@@ -371,7 +905,8 @@ function buildRepairInstruction(failureKind, details, { truncatedByLength = fals
     '- Every evidence item (in dimension_scores and technical_findings) MUST be an object { file_path, line_start, line_end, component, observation, evidence_type }.',
     '- Every strengths[], weaknesses[], and resume_readiness.verified_resume_points[] item MUST have a non-empty evidence_paths array citing only retrieved file paths from Trusted Inspected File Paths (never invent paths).',
     '- If a resume claim lacks support from any retrieved file path, remove it from verified_resume_points and place it in resume_readiness.missing_information (set verified_resume_points: [] if none can be verified).',
-    '- Never include secrets or credentials.',
+    ...tailSchemaReminder,
+    '- Never fabricate findings or invent evidence; never include secrets or credentials.',
   ].join('\n');
 }
 
@@ -412,6 +947,8 @@ async function evaluateGithubRepository(input, dependencies = {}) {
       dependencies.buildContextBudget || defaultBuildContextBudget,
     buildEvaluationPrompt:
       dependencies.buildEvaluationPrompt || defaultBuildEvaluationPrompt,
+    buildCompactRepairUserContext:
+      dependencies.buildCompactRepairUserContext || defaultBuildCompactRepairUserContext,
     validateEvaluationOutput:
       dependencies.validateEvaluationOutput || defaultValidateEvaluationOutput,
     calculateEvaluationMetrics:
@@ -419,6 +956,20 @@ async function evaluateGithubRepository(input, dependencies = {}) {
     getGroqClient: dependencies.getGroqClient || defaultGetGroqClient,
     getGroqModel: dependencies.getGroqModel || defaultGetGroqModel,
     callGroq: dependencies.callGroq || null,
+    sleep:
+      typeof dependencies.sleep === 'function'
+        ? dependencies.sleep
+        : (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    maxTpmRetries:
+      typeof dependencies.maxTpmRetries === 'number' && dependencies.maxTpmRetries >= 0
+        ? Math.min(dependencies.maxTpmRetries, 4)
+        : MAX_TPM_RETRIES,
+    maxRetryDelayMs:
+      typeof dependencies.maxRetryDelayMs === 'number' && dependencies.maxRetryDelayMs > 0
+        ? Math.min(dependencies.maxRetryDelayMs, 60000)
+        : MAX_TPM_RETRY_DELAY_MS,
+    logError:
+      typeof dependencies.logError === 'function' ? dependencies.logError : console.error,
   };
 
   // 1. Validate inputs
@@ -514,11 +1065,16 @@ async function evaluateGithubRepository(input, dependencies = {}) {
       return {
         content: rawOrEnvelope.content,
         finishReason: rawOrEnvelope.finishReason ?? rawOrEnvelope.finish_reason ?? null,
+        usage:
+          rawOrEnvelope.usage && typeof rawOrEnvelope.usage === 'object'
+            ? rawOrEnvelope.usage
+            : null,
       };
     }
     return {
       content: rawOrEnvelope,
       finishReason: null,
+      usage: null,
     };
   }
 
@@ -553,16 +1109,138 @@ async function evaluateGithubRepository(input, dependencies = {}) {
     return {
       content: choice?.message?.content,
       finishReason: choice?.finish_reason || null,
+      usage: response?.usage
+        ? {
+            prompt_tokens:
+              typeof response.usage.prompt_tokens === 'number'
+                ? response.usage.prompt_tokens
+                : null,
+            completion_tokens:
+              typeof response.usage.completion_tokens === 'number'
+                ? response.usage.completion_tokens
+                : null,
+            total_tokens:
+              typeof response.usage.total_tokens === 'number'
+                ? response.usage.total_tokens
+                : null,
+          }
+        : null,
     };
   }
 
-  // 4-7. Context budgeting -> Prompt building -> Groq call (adaptive payload tiers + max 1 repair retry)
+  // 4-7. Context budgeting -> Prompt building -> Groq call (adaptive payload tiers + bounded TPM retries + max 1 repair retry)
   let validatedParsed = null;
   let normalizedDimensions = null;
   let usedTier = null;
   let usedBudget = null;
   let usedPrompt = null;
   let repairAttempts = 0;
+  let repairUsedCompactContext = false;
+  let repairEstimatedPromptTokens = null;
+  let finalConfidenceEnforcement = { applied: false, action: 'none', max_allowed_confidence: null };
+  const tierFallbackHistory = [];
+  const tpmRetryHistory = [];
+  let tpmTotalDelayMs = 0;
+  const tokenUsageTracker = {
+    is_measured: false,
+    prompt_tokens: null,
+    completion_tokens: null,
+    total_tokens: null,
+    api_calls: 0,
+    per_call: [],
+  };
+
+  function recordTokenUsage(usage, { callType = 'initial', tierName = null } = {}) {
+    tokenUsageTracker.api_calls += 1;
+    if (!usage || typeof usage !== 'object') {
+      tokenUsageTracker.per_call.push({
+        call_type: callType,
+        tier: tierName,
+        is_measured: false,
+        prompt_tokens: null,
+        completion_tokens: null,
+        total_tokens: null,
+      });
+      return;
+    }
+    const hasPrompt = typeof usage.prompt_tokens === 'number' && Number.isFinite(usage.prompt_tokens);
+    const hasCompletion =
+      typeof usage.completion_tokens === 'number' && Number.isFinite(usage.completion_tokens);
+    const hasTotal = typeof usage.total_tokens === 'number' && Number.isFinite(usage.total_tokens);
+    if (!hasPrompt && !hasCompletion && !hasTotal) {
+      tokenUsageTracker.per_call.push({
+        call_type: callType,
+        tier: tierName,
+        is_measured: false,
+        prompt_tokens: null,
+        completion_tokens: null,
+        total_tokens: null,
+      });
+      return;
+    }
+
+    tokenUsageTracker.is_measured = true;
+    if (hasPrompt) {
+      tokenUsageTracker.prompt_tokens = (tokenUsageTracker.prompt_tokens || 0) + usage.prompt_tokens;
+    }
+    if (hasCompletion) {
+      tokenUsageTracker.completion_tokens =
+        (tokenUsageTracker.completion_tokens || 0) + usage.completion_tokens;
+    }
+    if (hasTotal) {
+      tokenUsageTracker.total_tokens = (tokenUsageTracker.total_tokens || 0) + usage.total_tokens;
+    }
+    tokenUsageTracker.per_call.push({
+      call_type: callType,
+      tier: tierName,
+      is_measured: true,
+      prompt_tokens: hasPrompt ? usage.prompt_tokens : null,
+      completion_tokens: hasCompletion ? usage.completion_tokens : null,
+      total_tokens: hasTotal ? usage.total_tokens : null,
+    });
+  }
+
+  async function executeGroqWithTpmRetry({ messages, tier, promptResult, callType = 'initial' }) {
+    for (let tpmAttempt = 0; ; tpmAttempt++) {
+      try {
+        const res = await executeGroq({ messages, tier, promptResult });
+        recordTokenUsage(res.usage, { callType, tierName: tier.name });
+        return res;
+      } catch (err) {
+        const limitKind = classifyGroqLimitError(err);
+        const rateInfo = extractRateLimitInfo(err);
+        const isRollingTpm429 = limitKind === 'tpm_throttle' && !rateInfo.isPayloadTooLarge;
+        const isUnknown429 = limitKind === 'unknown_429';
+        const allowedRetries = isRollingTpm429
+          ? deps.maxTpmRetries
+          : isUnknown429
+            ? Math.min(deps.maxTpmRetries, 1)
+            : 0;
+
+        if ((isRollingTpm429 || isUnknown429) && tpmAttempt < allowedRetries) {
+          const hint = extractRetryAfterMs(err, deps.maxRetryDelayMs, limitKind);
+          const defaultBackoff = isUnknown429
+            ? Math.min(DEFAULT_TPM_RETRY_BASE_DELAY_MS * 2, deps.maxRetryDelayMs)
+            : Math.min(DEFAULT_TPM_RETRY_BASE_DELAY_MS * Math.pow(2, tpmAttempt), deps.maxRetryDelayMs);
+          const backoffMs = hint.delayMs !== null ? hint.delayMs : defaultBackoff;
+
+          tpmTotalDelayMs += backoffMs;
+          tpmRetryHistory.push({
+            attempt: tpmAttempt + 1,
+            tier: tier.name,
+            call_type: callType,
+            classification: limitKind,
+            delay_ms: backoffMs,
+            retry_after_source: hint.source || (isUnknown429 ? 'conservative_backoff' : 'exponential_backoff'),
+            reason: sanitizeServiceText(err?.message || 'Rate limit reached'),
+          });
+          await deps.sleep(backoffMs);
+          continue;
+        }
+        throw err;
+      }
+    }
+  }
 
   for (let tierIdx = 0; tierIdx < tierSequence.length; tierIdx++) {
     const tier = tierSequence[tierIdx];
@@ -613,19 +1291,51 @@ async function evaluateGithubRepository(input, dependencies = {}) {
     usedBudget = budgetedContext;
     usedPrompt = promptResult;
 
-    // Step 6: Groq invocation (with adaptive payload-tier fallback on context/TPM errors)
+    // Step 6: Groq invocation (with bounded TPM retry + adaptive payload-tier fallback on context/TPM errors)
     let groqResult;
     try {
-      groqResult = await executeGroq({
+      groqResult = await executeGroqWithTpmRetry({
         messages: promptResult.messages,
         tier,
         promptResult,
+        callType: 'initial',
       });
     } catch (groqErr) {
-      if (isPayloadOrContextError(groqErr) && tierIdx < tierSequence.length - 1) {
+      const limitKind = classifyGroqLimitError(groqErr);
+      const rateInfo = extractRateLimitInfo(groqErr);
+      const canFallbackTier = limitKind === 'context_window' || limitKind === 'tpm_throttle';
+      if (canFallbackTier && tierIdx < tierSequence.length - 1) {
+        const hint = extractRetryAfterMs(groqErr, deps.maxRetryDelayMs, limitKind);
+        tierFallbackHistory.push({
+          tier: tier.name,
+          reason_type: limitKind,
+          limit_detail: rateInfo.isPayloadTooLarge ? 'tpm_payload_too_large' : limitKind,
+          stage: 'initial',
+          estimated_prompt_tokens: promptResult.metadata?.estimated_prompt_tokens?.tokens ?? null,
+          retry_after_ms: hint.delayMs,
+          message: sanitizeServiceText(groqErr?.message || ''),
+        });
+        if (limitKind === 'tpm_throttle' && !rateInfo.isPayloadTooLarge) {
+          const fallbackDelayMs = hint.delayMs !== null ? hint.delayMs : DEFAULT_TPM_RETRY_BASE_DELAY_MS;
+          tpmTotalDelayMs += fallbackDelayMs;
+          await deps.sleep(fallbackDelayMs);
+        }
         continue;
       }
-      throw mapGroqError(groqErr, model);
+      throw mapGroqError(
+        groqErr,
+        model,
+        {
+          tpm_retry_attempts: tpmRetryHistory.length,
+          tpm_total_delay_ms: tpmTotalDelayMs,
+          tier_fallback_history: tierFallbackHistory,
+          token_usage: {
+            estimated_prompt_tokens: promptResult.metadata?.estimated_prompt_tokens?.tokens ?? null,
+            actual: tokenUsageTracker,
+          },
+        },
+        deps.logError
+      );
     }
 
     // Step 7: Parse and validate against trusted inspection paths (max 1 controlled repair retry)
@@ -633,14 +1343,54 @@ async function evaluateGithubRepository(input, dependencies = {}) {
     let currentFinishReason = groqResult.finishReason;
     let attemptParseError = null;
     let attemptValidationResult = null;
+    let lastConfidenceEnforcement = { applied: false, action: 'none', max_allowed_confidence: null };
+
+    const backendConfidenceAssessment =
+      budgetedContext?.confidence_assessment || inspectionResult?.confidence_assessment || null;
+    const maxAllowedConfidence =
+      backendConfidenceAssessment?.max_allowed_confidence ||
+      backendConfidenceAssessment?.level ||
+      null;
+    const aiSuppliedPaths =
+      Array.isArray(promptResult?.metadata?.trusted_paths) && promptResult.metadata.trusted_paths.length > 0
+        ? promptResult.metadata.trusted_paths
+        : (budgetedContext?.ai_context?.source_files || []).map((f) => f.path);
 
     for (let attempt = 0; attempt <= MAX_VALIDATION_REPAIR_ATTEMPTS; attempt++) {
       attemptParseError = null;
       attemptValidationResult = null;
 
       let parsedCandidate = null;
+      let rawParsedDraft = null;
       try {
-        parsedCandidate = normalizeParsedEvaluationPayload(parseAiJsonResponse(currentRaw));
+        const parsedNormalized = normalizeParsedEvaluationPayload(parseAiJsonResponse(currentRaw));
+        rawParsedDraft = parsedNormalized;
+        const otherRequiredKeys = [...TOP_LEVEL_KEYS, ...AI_EXTENDED_KEYS].filter(
+          (k) => k !== 'evaluation_confidence'
+        );
+        const isIncompleteTopLevel =
+          !parsedNormalized ||
+          typeof parsedNormalized !== 'object' ||
+          Array.isArray(parsedNormalized) ||
+          otherRequiredKeys.some((k) => !(k in parsedNormalized));
+
+        // Do not silently synthesize missing evaluation_confidence onto an incomplete/truncated object;
+        // let validation report all missing top-level fields accurately on incomplete responses.
+        if (!isIncompleteTopLevel || 'evaluation_confidence' in parsedNormalized) {
+          const confidenceResult = enforceConfidencePolicy(
+            parsedNormalized,
+            backendConfidenceAssessment
+          );
+          parsedCandidate = confidenceResult.evaluation;
+          lastConfidenceEnforcement = confidenceResult.enforcement;
+        } else {
+          parsedCandidate = parsedNormalized;
+          lastConfidenceEnforcement = {
+            applied: false,
+            action: 'deferred_incomplete_payload',
+            max_allowed_confidence: maxAllowedConfidence,
+          };
+        }
       } catch (parseErr) {
         attemptParseError = parseErr;
       }
@@ -648,13 +1398,18 @@ async function evaluateGithubRepository(input, dependencies = {}) {
       if (!attemptParseError) {
         const validationRes = deps.validateEvaluationOutput(parsedCandidate, {
           retrievedFiles: inspectionResult.trusted_retrieved_paths,
+          aiSuppliedFiles: aiSuppliedPaths,
           lineNumbersAvailable: inspectionResult.line_numbers_available,
           allowComputedMetrics: false,
+          requireProjectUnderstanding: true,
+          allowBackendInspectionMetadata: false,
+          maxAllowedConfidence,
         });
 
         if (validationRes.valid) {
           validatedParsed = parsedCandidate;
           normalizedDimensions = validationRes.normalized_dimensions;
+          finalConfidenceEnforcement = lastConfidenceEnforcement;
           break;
         }
         attemptValidationResult = validationRes;
@@ -666,34 +1421,111 @@ async function evaluateGithubRepository(input, dependencies = {}) {
       }
 
       repairAttempts += 1;
+      repairUsedCompactContext = true;
       const truncatedByLength = currentFinishReason === 'length';
+      const missingTopLevelKeys = Array.isArray(attemptValidationResult?.errors)
+        ? attemptValidationResult.errors
+            .filter((e) => e.code === 'MISSING_TOP_LEVEL_FIELD')
+            .map((e) => e.path)
+        : [];
       const repairPrompt = attemptParseError
         ? buildRepairInstruction(attemptParseError.code, null, { truncatedByLength })
         : buildRepairInstruction('VALIDATION_FAILED', attemptValidationResult.errors, {
             truncatedByLength,
+            missingTopLevelKeys,
           });
 
-      const repairMessages = [
-        ...promptResult.messages,
-        { role: 'user', content: repairPrompt },
-      ];
+      const compactRepairUserMsg = deps.buildCompactRepairUserContext({
+        budgetedContext,
+        aiSuppliedPaths,
+        repairInstruction: '',
+        previousCandidate: null,
+      });
+
+      let boundedDraftMsg = null;
+      if (!attemptParseError && rawParsedDraft && typeof rawParsedDraft === 'object') {
+        try {
+          const serializedDraft = sanitizeServiceText(JSON.stringify(rawParsedDraft));
+          const cappedDraft =
+            serializedDraft.length > 4200
+              ? `${serializedDraft.slice(0, 4200)}... [truncated]`
+              : serializedDraft;
+          boundedDraftMsg = { role: 'assistant', content: cappedDraft };
+        } catch {
+          boundedDraftMsg = null;
+        }
+      }
+
+      const systemMsg =
+        promptResult.messages.find((m) => m.role === 'system') || promptResult.messages[0];
+      const repairMessages = boundedDraftMsg
+        ? [
+            systemMsg,
+            { role: 'user', content: compactRepairUserMsg },
+            boundedDraftMsg,
+            { role: 'user', content: repairPrompt },
+          ]
+        : [
+            systemMsg,
+            { role: 'user', content: compactRepairUserMsg },
+            { role: 'user', content: repairPrompt },
+          ];
+      const repairTotalChars = repairMessages.reduce(
+        (acc, msg) => acc + (typeof msg?.content === 'string' ? msg.content.length : 0),
+        0
+      );
+      repairEstimatedPromptTokens = estimateTokensFromChars(repairTotalChars);
 
       try {
-        const repairResult = await executeGroq({
+        const repairResult = await executeGroqWithTpmRetry({
           messages: repairMessages,
           tier,
           promptResult,
+          callType: 'repair',
         });
         currentRaw = repairResult.content;
         currentFinishReason = repairResult.finishReason;
       } catch (repairGroqErr) {
-        if (isPayloadOrContextError(repairGroqErr) && tierIdx < tierSequence.length - 1) {
+        const limitKind = classifyGroqLimitError(repairGroqErr);
+        const rateInfo = extractRateLimitInfo(repairGroqErr);
+        const canFallbackTier = limitKind === 'context_window' || limitKind === 'tpm_throttle';
+        if (canFallbackTier && tierIdx < tierSequence.length - 1) {
+          const hint = extractRetryAfterMs(repairGroqErr, deps.maxRetryDelayMs, limitKind);
+          tierFallbackHistory.push({
+            tier: tier.name,
+            reason_type: limitKind,
+            limit_detail: rateInfo.isPayloadTooLarge ? 'tpm_payload_too_large' : limitKind,
+            stage: 'repair_retry',
+            estimated_prompt_tokens: repairEstimatedPromptTokens,
+            retry_after_ms: hint.delayMs,
+            message: sanitizeServiceText(repairGroqErr?.message || ''),
+          });
+          if (limitKind === 'tpm_throttle' && !rateInfo.isPayloadTooLarge) {
+            const fallbackDelayMs = hint.delayMs !== null ? hint.delayMs : DEFAULT_TPM_RETRY_BASE_DELAY_MS;
+            tpmTotalDelayMs += fallbackDelayMs;
+            await deps.sleep(fallbackDelayMs);
+          }
           repairAttempts = Math.max(0, repairAttempts - 1);
           attemptParseError = null;
           attemptValidationResult = null;
           break;
         }
-        throw mapGroqError(repairGroqErr, model);
+        throw mapGroqError(
+          repairGroqErr,
+          model,
+          {
+            tpm_retry_attempts: tpmRetryHistory.length,
+            tpm_total_delay_ms: tpmTotalDelayMs,
+            tier_fallback_history: tierFallbackHistory,
+            repair_attempts: repairAttempts,
+            token_usage: {
+              estimated_prompt_tokens: promptResult.metadata?.estimated_prompt_tokens?.tokens ?? null,
+              repair_estimated_prompt_tokens: repairEstimatedPromptTokens,
+              actual: tokenUsageTracker,
+            },
+          },
+          deps.logError
+        );
       }
     }
 
@@ -757,6 +1589,32 @@ async function evaluateGithubRepository(input, dependencies = {}) {
     };
   });
 
+  const suppliedAllPaths =
+    Array.isArray(usedPrompt?.metadata?.trusted_paths) && usedPrompt.metadata.trusted_paths.length > 0
+      ? usedPrompt.metadata.trusted_paths
+      : (usedBudget?.ai_context?.source_files || []).map((f) => f.path);
+
+  const aiInspectedEvidencePaths = collectAiInspectedEvidencePaths(validatedParsed, suppliedAllPaths);
+
+  const rawBackendInspectionMetrics =
+    usedBudget?.inspection_metrics ?? inspectionResult?.inspection_metrics ?? null;
+  const backendInspectionMetrics = buildStageSeparatedInspectionMetrics(
+    rawBackendInspectionMetrics,
+    usedBudget?.stage_metrics ?? null,
+    aiInspectedEvidencePaths
+  );
+  const backendArchitectureProfile =
+    usedBudget?.architecture_profile ?? inspectionResult?.architecture_profile ?? null;
+  const backendInspectionCompleteness =
+    usedBudget?.inspection_completeness ?? inspectionResult?.inspection_completeness ?? null;
+  const backendConfidenceAssessment =
+    usedBudget?.confidence_assessment ?? inspectionResult?.confidence_assessment ?? null;
+  const backendInspectionLimitations = Array.isArray(usedBudget?.inspection_limitations)
+    ? [...usedBudget.inspection_limitations]
+    : Array.isArray(inspectionResult?.limitations)
+      ? [...inspectionResult.limitations]
+      : [];
+
   const finalEvaluation = {
     ...validatedParsed,
     schema_version: VERSIONS.schemaVersion,
@@ -766,6 +1624,11 @@ async function evaluateGithubRepository(input, dependencies = {}) {
       ...validatedParsed.evaluation_confidence,
       evaluated_weight_coverage: metrics.evaluated_weight_coverage,
     },
+    inspection_metrics: backendInspectionMetrics,
+    architecture_profile: backendArchitectureProfile,
+    inspection_completeness: backendInspectionCompleteness,
+    confidence_assessment: backendConfidenceAssessment,
+    inspection_limitations: backendInspectionLimitations,
   };
 
   return {
@@ -786,6 +1649,12 @@ async function evaluateGithubRepository(input, dependencies = {}) {
         evaluated_weight_coverage: metrics.evaluated_weight_coverage,
         reason: finalEvaluation.evaluation_confidence.reason,
       },
+      confidence_enforcement: finalConfidenceEnforcement,
+      inspection_metrics: backendInspectionMetrics,
+      architecture_profile: backendArchitectureProfile,
+      inspection_completeness: backendInspectionCompleteness,
+      confidence_assessment: backendConfidenceAssessment,
+      inspection_limitations: backendInspectionLimitations,
       role_context: usedPrompt.metadata.role_context,
       experience_context: usedPrompt.metadata.experience_context,
       repository: {
@@ -799,22 +1668,40 @@ async function evaluateGithubRepository(input, dependencies = {}) {
         detected_languages: inspectionResult.repository?.detected_languages || [],
       },
       tier_used: usedTier.name,
+      tier_fallback_history: tierFallbackHistory,
+      tpm_retry_attempts: tpmRetryHistory.length,
+      tpm_total_delay_ms: tpmTotalDelayMs,
+      tpm_retry_history: tpmRetryHistory,
       repair_attempted: repairAttempts > 0,
       repair_attempts: repairAttempts,
+      repair_used_compact_context: repairUsedCompactContext,
       trusted_retrieved_paths: [...inspectionResult.trusted_retrieved_paths],
+      supplied_to_groq_paths: [...suppliedAllPaths],
       line_numbers_available: Boolean(inspectionResult.line_numbers_available),
       budget_utilization: usedBudget.budget.utilization,
       estimated_tokens: usedBudget.budget.estimated_tokens,
+      token_usage: {
+        estimated_prompt_tokens: usedPrompt?.metadata?.estimated_prompt_tokens?.tokens ?? null,
+        repair_estimated_prompt_tokens: repairEstimatedPromptTokens,
+        actual: tokenUsageTracker,
+      },
     },
   };
 }
 
 module.exports = {
   MAX_VALIDATION_REPAIR_ATTEMPTS,
+  MAX_TPM_RETRIES,
   isValidGithubRepoUrl,
+  extractRetryAfterMs,
+  extractGroqErrorDiagnostics,
+  mapGroqError,
+  classifyGroqLimitError,
+  classifyPayloadOrContextError,
   parseAiJsonResponse,
   normalizeEvaluatedDimensionScore,
   normalizeParsedEvaluationPayload,
+  enforceConfidencePolicy,
   buildRepairInstruction,
   evaluateGithubRepository,
 };

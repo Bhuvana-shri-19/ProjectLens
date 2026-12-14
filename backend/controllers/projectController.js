@@ -99,6 +99,7 @@ function buildAdapterInputRecord(project) {
 
 const HISTORY_PROJECTION_EVAL_KEYS = new Set([
   'schema_version',
+  'evaluation_status',
   'impressivenessScore',
   'complexityLevel',
   'overall_score',
@@ -268,6 +269,28 @@ function createProjectController(dependencies = {}) {
           isProvisionalExperienceLevel,
           commitSha,
           evaluatedAt,
+          projectType:
+            typeof evaluation.project_understanding?.project_type === 'string' &&
+            evaluation.project_understanding.project_type.trim()
+              ? evaluation.project_understanding.project_type.trim()
+              : typeof v1Project.project_category === 'string' &&
+                v1Project.project_category.trim()
+              ? v1Project.project_category.trim()
+              : null,
+          architectureType: evaluation.architecture_profile?.architecture_type ?? null,
+          inspectionCompleteness:
+            evaluation.inspection_completeness &&
+            typeof evaluation.inspection_completeness === 'object'
+              ? {
+                  status: evaluation.inspection_completeness.status ?? null,
+                  layer_coverage_percentage:
+                    evaluation.inspection_completeness.layer_coverage_percentage ?? null,
+                  eligible_file_coverage_percentage:
+                    evaluation.inspection_completeness.eligible_file_coverage_percentage ?? null,
+                }
+              : null,
+          confidenceLevel: evaluation.evaluation_confidence?.level ?? null,
+          evaluationStatus: evaluation.evaluation_status ?? null,
         });
       } catch (dbError) {
         const safeDbMessage = sanitizeErrorMessage(
@@ -335,7 +358,7 @@ function createProjectController(dependencies = {}) {
 
       const projects = await ProjectResultModel.find({ userId: req.user._id })
         .select(
-          'projectName githubUrl repositoryOwner repositoryName repoInfo overallScore schemaVersion methodologyVersion rubricVersion evaluatedWeightCoverage targetRole experienceLevel isProvisionalExperienceLevel evaluatedAt evaluation.schema_version evaluation.impressivenessScore evaluation.complexityLevel evaluation.overall_score evaluation.evaluation_confidence.evaluated_weight_coverage createdAt updatedAt'
+          'projectName projectType architectureType inspectionCompleteness confidenceLevel evaluationStatus githubUrl repositoryOwner repositoryName repoInfo overallScore schemaVersion methodologyVersion rubricVersion evaluatedWeightCoverage targetRole experienceLevel isProvisionalExperienceLevel evaluatedAt evaluation.schema_version evaluation.evaluation_status evaluation.impressivenessScore evaluation.complexityLevel evaluation.overall_score evaluation.evaluation_confidence.level evaluation.evaluation_confidence.evaluated_weight_coverage createdAt updatedAt'
         )
         .sort({ createdAt: -1 })
         .lean();
@@ -345,13 +368,37 @@ function createProjectController(dependencies = {}) {
 
       const formattedProjects = projects.map((project, index) => {
         const safeProject = redactPayloadSecretsNonMutating(project);
+        const evaluationView = evaluationViews[index];
+        const summary = {
+          project_name: safeProject.projectName || evaluationView?.projectName || null,
+          project_type: safeProject.projectType ?? null,
+          architecture_type: safeProject.architectureType ?? null,
+          overall_score:
+            evaluationView?.score_summary?.display_score ??
+            (typeof safeProject.overallScore === 'number' ? safeProject.overallScore : null),
+          inspection_completeness:
+            safeProject.inspectionCompleteness &&
+            typeof safeProject.inspectionCompleteness === 'object'
+              ? safeProject.inspectionCompleteness
+              : null,
+          confidence_level:
+            safeProject.confidenceLevel ??
+            safeProject.evaluation?.evaluation_confidence?.level ??
+            null,
+          evaluation_status:
+            safeProject.evaluationStatus ??
+            safeProject.evaluation?.evaluation_status ??
+            null,
+        };
+
         // Strip internal summary projection if full evaluation was not part of history payload
         if (isProjectedSummaryEvaluationOnly(safeProject.evaluation)) {
           delete safeProject.evaluation;
         }
         return {
           ...safeProject,
-          evaluationView: evaluationViews[index],
+          summary,
+          evaluationView,
         };
       });
 

@@ -742,6 +742,165 @@ async function runTests() {
     console.log('10. Legacy adapter integration across history & detail (all 3 formats + secret safety): PASS');
   }
 
+  // 11. Task 3 & 4: history API summary fields across enriched v1, old 17-key v1, and legacy-v0 without returning full evaluation
+  {
+    const enrichedEvalResult = makeSampleEvaluationResult(85);
+    enrichedEvalResult.evaluation.project_understanding = {
+      project_name: 'enriched-app',
+      project_type: 'Full-stack SaaS',
+    };
+    enrichedEvalResult.evaluation.architecture_profile = {
+      architecture_type: 'multi_area',
+    };
+    enrichedEvalResult.evaluation.inspection_completeness = {
+      status: 'partial',
+      layer_coverage_percentage: 100,
+      eligible_file_coverage_percentage: 55.5,
+    };
+
+    const stored = [];
+    const controller = createProjectController({
+      ensureDbConnected: () => true,
+      evaluateGithubRepository: async () => enrichedEvalResult,
+      ProjectResult: {
+        async create(doc) {
+          const rec = { _id: '66f1a2b3c4d5e6f708092001', createdAt: new Date('2026-12-14T10:00:00.000Z'), ...doc };
+          stored.push(rec);
+          return rec;
+        },
+        find() {
+          return {
+            select() {
+              return this;
+            },
+            sort() {
+              return this;
+            },
+            async lean() {
+              return [
+                // 1) Enriched v1 history projection (no full evaluation.project_understanding)
+                {
+                  _id: '66f1a2b3c4d5e6f708092001',
+                  userId: 'u-hist',
+                  projectName: 'enriched-app',
+                  projectType: 'Full-stack SaaS',
+                  architectureType: 'multi_area',
+                  overallScore: 85,
+                  inspectionCompleteness: {
+                    status: 'partial',
+                    layer_coverage_percentage: 100,
+                    eligible_file_coverage_percentage: 55.5,
+                  },
+                  confidenceLevel: 'medium',
+                  evaluationStatus: 'completed',
+                  schemaVersion: VERSIONS.schemaVersion,
+                  evaluation: {
+                    schema_version: VERSIONS.schemaVersion,
+                    evaluation_status: 'completed',
+                    overall_score: 85,
+                    evaluation_confidence: { level: 'medium', evaluated_weight_coverage: 100 },
+                  },
+                },
+                // 2) Old 17-key v1 record (no new summary columns)
+                {
+                  _id: '66f1a2b3c4d5e6f708092002',
+                  userId: 'u-hist',
+                  projectName: 'old-v1-app',
+                  overallScore: 76,
+                  schemaVersion: VERSIONS.schemaVersion,
+                  evaluation: {
+                    schema_version: VERSIONS.schemaVersion,
+                    overall_score: 76,
+                    evaluation_confidence: { evaluated_weight_coverage: 90 },
+                  },
+                },
+                // 3) Legacy-v0 record
+                {
+                  _id: '66f1a2b3c4d5e6f708092003',
+                  userId: 'u-hist',
+                  projectName: 'legacy-app',
+                  overallScore: 72,
+                  schemaVersion: null,
+                  evaluation: {
+                    impressivenessScore: 72,
+                    complexityLevel: 'Intermediate',
+                  },
+                },
+              ];
+            },
+          };
+        },
+        findOne() {
+          return {
+            async lean() {
+              return stored[0] || null;
+            },
+          };
+        },
+      },
+    });
+
+    const analyzeRes = createMockRes();
+    await controller.analyzeProject(
+      { user: { _id: 'u-hist' }, body: { githubUrl: 'https://github.com/example-org/enriched-app' } },
+      analyzeRes
+    );
+    assert.strictEqual(analyzeRes.statusCode, 201);
+    assert.strictEqual(stored[0].projectType, 'Full-stack SaaS');
+    assert.strictEqual(stored[0].architectureType, 'multi_area');
+    assert.strictEqual(stored[0].confidenceLevel, 'medium');
+    assert.strictEqual(stored[0].evaluationStatus, 'completed');
+    assert.strictEqual(stored[0].inspectionCompleteness.eligible_file_coverage_percentage, 55.5);
+
+    const listRes = createMockRes();
+    await controller.getProjects({ user: { _id: 'u-hist' } }, listRes);
+    assert.strictEqual(listRes.statusCode, 200);
+    assert.strictEqual(listRes.body.data.length, 3);
+
+    const [histEnriched, histOldV1, histLegacy] = listRes.body.data;
+    assert.strictEqual('evaluation' in histEnriched, false);
+    assert.deepStrictEqual(histEnriched.summary, {
+      project_name: 'enriched-app',
+      project_type: 'Full-stack SaaS',
+      architecture_type: 'multi_area',
+      overall_score: 85,
+      inspection_completeness: {
+        status: 'partial',
+        layer_coverage_percentage: 100,
+        eligible_file_coverage_percentage: 55.5,
+      },
+      confidence_level: 'medium',
+      evaluation_status: 'completed',
+    });
+
+    // Old 17-key v1 and legacy-v0 keep missing summary fields null without fabrication
+    assert.strictEqual('evaluation' in histOldV1, false);
+    assert.strictEqual(histOldV1.summary.project_name, 'old-v1-app');
+    assert.strictEqual(histOldV1.summary.overall_score, 76);
+    assert.strictEqual(histOldV1.summary.project_type, null);
+    assert.strictEqual(histOldV1.summary.architecture_type, null);
+    assert.strictEqual(histOldV1.summary.inspection_completeness, null);
+
+    assert.strictEqual('evaluation' in histLegacy, false);
+    assert.strictEqual(histLegacy.summary.project_name, 'legacy-app');
+    assert.strictEqual(histLegacy.summary.overall_score, 72);
+    assert.strictEqual(histLegacy.summary.project_type, null);
+    assert.strictEqual(histLegacy.summary.architecture_type, null);
+    assert.strictEqual(histLegacy.summary.inspection_completeness, null);
+    assert.strictEqual(histLegacy.summary.confidence_level, null);
+    assert.strictEqual(histLegacy.summary.evaluation_status, null);
+
+    // Detail endpoint still returns full evaluation including project_understanding
+    const detailRes = createMockRes();
+    await controller.getProjectById(
+      { user: { _id: 'u-hist' }, params: { id: '66f1a2b3c4d5e6f708092001' } },
+      detailRes
+    );
+    assert.strictEqual(detailRes.statusCode, 200);
+    assert.strictEqual(detailRes.body.data.evaluation.project_understanding.project_type, 'Full-stack SaaS');
+    console.log('11. Task 3 & 4 history summary support across enriched v1, old v1, and legacy-v0: PASS');
+  }
+
   console.log('ALL PROJECT CONTROLLER TESTS PASSED');
 }
 

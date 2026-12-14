@@ -32,8 +32,8 @@ const PAYLOAD_TIERS = [
   },
   {
     name: 'compact-sample',
-    maxFiles: 6,
-    maxFileChars: 1100,
+    maxFiles: 10,
+    maxFileChars: 650,
     maxTotalChars: 4600,
     maxReadmeChars: 550,
     maxFolderPaths: 18,
@@ -42,8 +42,8 @@ const PAYLOAD_TIERS = [
   },
   {
     name: 'focused-sample',
-    maxFiles: 4,
-    maxFileChars: 1000,
+    maxFiles: 9,
+    maxFileChars: 500,
     maxTotalChars: 3500,
     maxReadmeChars: 450,
     maxFolderPaths: 14,
@@ -52,8 +52,8 @@ const PAYLOAD_TIERS = [
   },
   {
     name: 'minimal-core',
-    maxFiles: 3,
-    maxFileChars: 900,
+    maxFiles: 6,
+    maxFileChars: 420,
     maxTotalChars: 2400,
     maxReadmeChars: 350,
     maxFolderPaths: 10,
@@ -166,7 +166,8 @@ function getGroqClient() {
   }
 
   if (!cachedClient || cachedApiKey !== status.key) {
-    cachedClient = new Groq({ apiKey: status.key });
+    // Disable SDK-internal retries so evaluationService owns bounded TPM backoff, Retry-After handling, and telemetry.
+    cachedClient = new Groq({ apiKey: status.key, maxRetries: 0 });
     cachedApiKey = status.key;
   }
 
@@ -326,16 +327,242 @@ Return only valid JSON.`;
   };
 }
 
-function isPayloadOrContextError(error) {
-  const status = error.status || error.response?.status;
-  const errorCode = error.code || error.error?.code;
-  const msg = sanitizeErrorMessage(error.message);
+function readHeaderCaseInsensitive(headers, targetName) {
+  if (!headers) return null;
+  const targetLower = targetName.toLowerCase();
+  if (typeof headers.get === 'function') {
+    const val = headers.get(targetName) || headers.get(targetLower);
+    return val !== undefined && val !== null ? String(val) : null;
+  }
+  if (typeof headers === 'object') {
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() === targetLower && v !== undefined && v !== null) {
+        return String(v);
+      }
+    }
+  }
+  return null;
+}
 
-  return (
+function parseDurationToMs(raw) {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
+    return Math.ceil(raw);
+  }
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    return Math.ceil(Number(trimmed) * 1000);
+  }
+
+  let totalMs = 0;
+  let matched = false;
+  const hourMatch = trimmed.match(/(\d+(?:\.\d+)?)\s*h/i);
+  if (hourMatch) {
+    totalMs += Number(hourMatch[1]) * 3600000;
+    matched = true;
+  }
+  const minMatch = trimmed.match(/(\d+(?:\.\d+)?)\s*m(?!s)/i);
+  if (minMatch) {
+    totalMs += Number(minMatch[1]) * 60000;
+    matched = true;
+  }
+  const secMatch = trimmed.match(/(\d+(?:\.\d+)?)\s*s(?:ec(?:ond)?s?)?\b/i);
+  if (secMatch) {
+    totalMs += Number(secMatch[1]) * 1000;
+    matched = true;
+  }
+  const msMatch = trimmed.match(/(\d+(?:\.\d+)?)\s*ms\b/i);
+  if (msMatch) {
+    totalMs += Number(msMatch[1]);
+    matched = true;
+  }
+  if (matched) {
+    return Math.ceil(totalMs);
+  }
+
+  const parsedDate = Date.parse(trimmed);
+  if (!Number.isNaN(parsedDate)) {
+    return Math.max(0, parsedDate - Date.now());
+  }
+
+  return null;
+}
+
+function formatDurationHuman(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return null;
+  const totalSec = Math.ceil(ms / 1000);
+  if (totalSec < 60) return `${totalSec}s`;
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  const parts = [];
+  if (hours > 0) parts.push(`${hours}h`);
+  if (mins > 0) parts.push(`${mins}m`);
+  if (secs > 0 && hours === 0) parts.push(`${secs}s`);
+  return parts.join(' ');
+}
+
+function parseOptionalIntHeader(val) {
+  if (typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  return /^\d+$/.test(trimmed) ? Number(trimmed) : null;
+}
+
+function extractRateLimitInfo(error) {
+  const headers = error?.headers || error?.response?.headers || null;
+  const retryAfter = readHeaderCaseInsensitive(headers, 'retry-after');
+  const limitRequests = readHeaderCaseInsensitive(headers, 'x-ratelimit-limit-requests');
+  const remainingRequests = readHeaderCaseInsensitive(headers, 'x-ratelimit-remaining-requests');
+  const resetRequests = readHeaderCaseInsensitive(headers, 'x-ratelimit-reset-requests');
+  const limitTokens = readHeaderCaseInsensitive(headers, 'x-ratelimit-limit-tokens');
+  const remainingTokens = readHeaderCaseInsensitive(headers, 'x-ratelimit-remaining-tokens');
+  const resetTokens = readHeaderCaseInsensitive(headers, 'x-ratelimit-reset-tokens');
+
+  const retryAfterHeaderMs = retryAfter ? parseDurationToMs(retryAfter) : null;
+  const resetRequestsMs = resetRequests ? parseDurationToMs(resetRequests) : null;
+  const resetTokensMs = resetTokens ? parseDurationToMs(resetTokens) : null;
+
+  const msg = typeof error?.message === 'string'
+    ? error.message
+    : typeof error?.error?.message === 'string'
+      ? error.error.message
+      : '';
+  const msgHintMatch =
+    msg.match(/try again in\s+([0-9]+(?:\.[0-9]+)?\s*(?:h|ms|s|m(?:\s*[0-9]+(?:\.[0-9]+)?s)?))/i) ||
+    msg.match(/retry[- ]after\s*[:=]?\s*([0-9]+(?:\.[0-9]+)?\s*(?:h|ms|seconds?|s)?)/i);
+  const messageHintMs = msgHintMatch ? parseDurationToMs(msgHintMatch[1]) : null;
+
+  const status = error?.statusCode || error?.status || error?.response?.status;
+  const errorCode = String(error?.code || error?.error?.code || '').toLowerCase();
+  const safeMsg = sanitizeErrorMessage(msg);
+  const isPayloadTooLarge =
     status === 413 ||
+    errorCode === 'groq_payload_too_large' ||
+    (/request too large|payload too large|request entity too large|tokens per minute.*Requested/i.test(
+      safeMsg
+    ) &&
+      status !== 429);
+
+  return {
+    retryAfter,
+    retryAfterHeaderMs,
+    limitRequests,
+    remainingRequests,
+    remainingRequestsNum: parseOptionalIntHeader(remainingRequests),
+    resetRequests,
+    resetRequestsMs,
+    limitTokens,
+    remainingTokens,
+    remainingTokensNum: parseOptionalIntHeader(remainingTokens),
+    resetTokens,
+    resetTokensMs,
+    messageHintMs,
+    isPayloadTooLarge,
+  };
+}
+
+/**
+ * Classifies Groq HTTP 429 / 413 / context errors using structured codes, types,
+ * messages, and rate-limit headers without inferring billing exhaustion from 429 alone.
+ *
+ * Returns:
+ *   'context_window' | 'billing_quota' | 'tpd_limit' | 'rpd_limit' | 'tpm_throttle' | 'unknown_429' | null
+ */
+function classifyGroqLimitError(error) {
+  if (!error || typeof error !== 'object') return null;
+
+  const status = error.statusCode || error.status || error.response?.status;
+  const errorCode = String(error.code || error.error?.code || '').toLowerCase();
+  const errorType = String(error.type || error.error?.type || '').toLowerCase();
+  const rawMsg =
+    typeof error.message === 'string' && error.message
+      ? error.message
+      : typeof error.error?.message === 'string'
+        ? error.error.message
+        : '';
+  const msg = sanitizeErrorMessage(rawMsg);
+  const info = extractRateLimitInfo(error);
+
+  if (
     errorCode === 'context_length_exceeded' ||
-    /context_length_exceeded|request too large|payload too large|tokens per minute|request entity too large|TPM/i.test(msg)
-  );
+    /context_length_exceeded|maximum context length|context window/i.test(msg)
+  ) {
+    return 'context_window';
+  }
+
+  // Only classify as billing_quota on explicit billing/account error codes or specific billing phrases;
+  // never match bare "quota" or infer billing exhaustion from HTTP 429 alone.
+  if (
+    errorCode === 'insufficient_quota' ||
+    errorCode === 'groq_quota_exceeded' ||
+    errorCode === 'billing_hard_limit_reached' ||
+    errorCode === 'account_inactive' ||
+    errorType === 'insufficient_quota' ||
+    errorType === 'billing_error' ||
+    /insufficient_quota|exceeded your current quota|billing.*(?:limit|exhausted|hard limit|issue)|credits? exhausted|payment required|payment method|account.*(?:suspended|deactivated)/i.test(
+      msg
+    )
+  ) {
+    return 'billing_quota';
+  }
+
+  // Daily token limit (TPD)
+  if (
+    /\bTPD\b|tokens per day|daily tokens?(?:\s+(?:limit|quota))?/i.test(msg) ||
+    ((status === 429 || errorCode === 'rate_limit_exceeded') &&
+      (errorType === 'tokens' || info.remainingTokensNum === 0) &&
+      info.resetTokensMs !== null &&
+      info.resetTokensMs > 120000)
+  ) {
+    return 'tpd_limit';
+  }
+
+  // Daily request limit (RPD)
+  if (
+    /\bRPD\b|requests per day|daily requests?(?:\s+(?:limit|quota))?/i.test(msg) ||
+    ((status === 429 || errorCode === 'rate_limit_exceeded') &&
+      info.remainingRequestsNum === 0 &&
+      (info.remainingTokensNum === null || info.remainingTokensNum > 0)) ||
+    ((status === 429 || errorCode === 'rate_limit_exceeded') &&
+      errorType === 'requests' &&
+      info.resetRequestsMs !== null &&
+      info.resetRequestsMs > 120000)
+  ) {
+    return 'rpd_limit';
+  }
+
+  // Tokens per minute (TPM) throttle (either 413 single-request TPM limit or 429 rolling TPM)
+  if (
+    info.isPayloadTooLarge ||
+    /\bTPM\b|tokens per minute/i.test(msg) ||
+    ((status === 429 || errorCode === 'rate_limit_exceeded' || errorCode === 'groq_rate_limit') &&
+      (errorType === 'tokens' || info.remainingTokensNum === 0))
+  ) {
+    return 'tpm_throttle';
+  }
+
+  // Generic / unattributed HTTP 429 rate limit
+  if (
+    status === 429 ||
+    errorCode === 'rate_limit_exceeded' ||
+    errorCode === 'groq_rate_limit' ||
+    /rate[_ ]?limit|too many requests/i.test(msg)
+  ) {
+    return 'unknown_429';
+  }
+
+  return null;
+}
+
+function isPayloadOrContextError(error) {
+  const kind = classifyGroqLimitError(error);
+  if (kind === 'context_window') return true;
+  if (kind === 'tpm_throttle') {
+    return extractRateLimitInfo(error).isPayloadTooLarge;
+  }
+  return false;
 }
 
 // Log safe startup diagnostics without exposing the API key
@@ -351,11 +578,11 @@ if (startupStatus.configured) {
   console.warn('Groq API key is missing in backend/.env - configure GROQ_API_KEY before running evaluations');
 }
 
-async function analyzeWithAI(repoData) {
+async function analyzeWithAI(repoData, dependencies = {}) {
   const model = getGroqModel();
 
   try {
-    const groq = getGroqClient();
+    const groq = dependencies.groqClient || getGroqClient();
 
     const files = (repoData.sourceFiles || []).filter(
       (file) => file && typeof file.path === 'string' && typeof file.content === 'string'
@@ -467,33 +694,77 @@ async function analyzeWithAI(repoData) {
       );
     }
 
-    if (isPayloadOrContextError(error)) {
-      throw createAIEvaluationError(
-        'Repository content exceeds Groq model context or payload size limits even after reducing the source-file sample.',
+    const limitKind = classifyGroqLimitError(error);
+    const rateInfo = extractRateLimitInfo(error);
+
+    if (limitKind === 'context_window') {
+      const err = createAIEvaluationError(
+        'Repository content exceeds Groq model context-window limits even after reducing the source-file sample.',
         413,
         'GROQ_PAYLOAD_TOO_LARGE'
       );
+      err.limitType = 'context_window';
+      throw err;
     }
 
-    if (status === 429) {
-      const isQuotaError =
-        errorCode === 'insufficient_quota' ||
-        errorType === 'insufficient_quota' ||
-        /quota|credit|billing/i.test(safeMessage);
+    if (limitKind === 'tpm_throttle' && rateInfo.isPayloadTooLarge) {
+      const err = createAIEvaluationError(
+        'Repository content exceeds Groq tokens-per-minute (TPM) payload limits even after reducing the source-file sample.',
+        413,
+        'GROQ_PAYLOAD_TOO_LARGE'
+      );
+      err.limitType = 'tpm_throttle';
+      throw err;
+    }
 
-      if (isQuotaError) {
-        throw createAIEvaluationError(
-          'Groq API quota or usage limit exceeded (429). Check your Groq account limits or billing.',
-          429,
-          'GROQ_QUOTA_EXCEEDED'
-        );
-      }
+    if (limitKind === 'billing_quota') {
+      const err = createAIEvaluationError(
+        'Groq account billing or credit quota exhausted (429). Check your Groq account billing and usage credits.',
+        429,
+        'GROQ_QUOTA_EXCEEDED'
+      );
+      err.limitType = 'billing_quota';
+      throw err;
+    }
 
-      throw createAIEvaluationError(
-        'Groq API rate limit exceeded (429). Please wait a moment and try again.',
+    if (limitKind === 'tpd_limit') {
+      const resetHuman = formatDurationHuman(rateInfo.resetTokensMs ?? rateInfo.retryAfterHeaderMs ?? rateInfo.messageHintMs);
+      const resetNote = resetHuman ? ` Reset window: ~${resetHuman}.` : '';
+      const err = createAIEvaluationError(
+        `Groq daily token limit (TPD) reached (429).${resetNote} Wait for the daily token window to reset before retrying.`,
+        429,
+        'GROQ_TPD_LIMIT'
+      );
+      err.limitType = 'tpd_limit';
+      throw err;
+    }
+
+    if (limitKind === 'rpd_limit') {
+      const resetHuman = formatDurationHuman(rateInfo.resetRequestsMs ?? rateInfo.retryAfterHeaderMs ?? rateInfo.messageHintMs);
+      const resetNote = resetHuman ? ` Reset window: ~${resetHuman}.` : '';
+      const err = createAIEvaluationError(
+        `Groq daily request limit (RPD) reached (429).${resetNote} Wait for the daily request window to reset before retrying.`,
+        429,
+        'GROQ_RPD_LIMIT'
+      );
+      err.limitType = 'rpd_limit';
+      throw err;
+    }
+
+    if (limitKind === 'tpm_throttle' || limitKind === 'unknown_429' || status === 429) {
+      const waitHuman = formatDurationHuman(
+        rateInfo.retryAfterHeaderMs ?? rateInfo.messageHintMs ?? rateInfo.resetTokensMs
+      );
+      const waitNote = waitHuman ? ` Wait ~${waitHuman} before retrying.` : ' Wait a moment before retrying.';
+      const err = createAIEvaluationError(
+        limitKind === 'tpm_throttle'
+          ? `Groq tokens-per-minute (TPM) rate limit exceeded (429).${waitNote}`
+          : `Groq API rate limit exceeded (429).${waitNote}`,
         429,
         'GROQ_RATE_LIMIT'
       );
+      err.limitType = limitKind || 'unknown_429';
+      throw err;
     }
 
     if (
@@ -545,5 +816,11 @@ module.exports = {
   getApiKeyStatus,
   getGroqModel,
   buildPromptsForTier,
+  classifyGroqLimitError,
+  isPayloadOrContextError,
+  extractRateLimitInfo,
+  formatDurationHuman,
+  parseDurationToMs,
+  readHeaderCaseInsensitive,
   PAYLOAD_TIERS,
 };

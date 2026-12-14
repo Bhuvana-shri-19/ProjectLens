@@ -3,7 +3,10 @@ const { DIMENSIONS, VERSIONS, TARGET_ROLES } = require('../config/rubricConfig')
 const { TOP_LEVEL_KEYS } = require('../validators/evaluationValidator');
 const { inspectRepository } = require('../inspection/repoInspector');
 const { buildContextBudget } = require('../inspection/contextBudgeter');
-const { buildEvaluationPrompt } = require('./promptBuilder');
+const {
+  buildEvaluationPrompt,
+  buildCompactRepairUserContext,
+} = require('./promptBuilder');
 
 function makeBudgetedContext(repoOverrides = {}, budgetOpts = {}) {
   const inspection = inspectRepository({
@@ -254,6 +257,114 @@ function runTests() {
     });
     assert.deepStrictEqual(runA, runB);
     console.log('12. Deterministic output for identical inputs: PASS');
+  }
+
+  // 13 & 14. Step 4: project_understanding schema/rules, architecture/confidence context, omitted files & secret isolation
+  {
+    const syntheticSecret = 'sk-proj-OmittedSecretShouldNeverAppear123456';
+    const budgetedContext = makeBudgetedContext();
+    const enrichedBudget = {
+      ...budgetedContext,
+      architecture_profile: {
+        architecture_type: 'full_stack',
+        detected_layers: ['frontend', 'backend'],
+        not_applicable_layers: [],
+        missing_evidence_layers: ['database'],
+      },
+      inspection_completeness: {
+        status: 'partial',
+        layer_coverage_percentage: 66.7,
+      },
+      confidence_assessment: {
+        level: 'medium',
+        max_allowed_confidence: 'medium',
+        evidence_quality: 'moderate',
+        reasons: ['Database models were omitted due to context budget.'],
+      },
+      inspection_limitations: [`Redacted note ${syntheticSecret}`],
+      coverage_and_limitations: {
+        ...budgetedContext.coverage_and_limitations,
+        omitted_files_not_ai_inspected: [
+          'backend/models/LargeModel.js',
+          '.env.production',
+          `secret-${syntheticSecret}.txt`,
+        ],
+      },
+    };
+
+    const prompt = buildEvaluationPrompt({
+      budgetedContext: enrichedBudget,
+      targetRole: 'Frontend Developer',
+    });
+    const combined = `${prompt.systemPrompt}\n${prompt.userPrompt}`;
+
+    assert(prompt.systemPrompt.includes('"project_understanding"'));
+    assert(prompt.systemPrompt.includes('readme_only'));
+    assert(prompt.systemPrompt.includes('unverified_claims'));
+    assert(prompt.systemPrompt.includes('Unknown / not verifiable from inspected evidence'));
+    assert(prompt.systemPrompt.includes('independently of target role'));
+    assert(prompt.userPrompt.includes('Max Allowed Confidence Ceiling: medium'));
+    assert(prompt.userPrompt.includes('backend/models/LargeModel.js'));
+    assert(prompt.userPrompt.includes('NOT AI-inspected; NEVER cite as inspected evidence'));
+    assert.strictEqual(combined.includes('.env.production'), false, 'Sensitive path leaked in omitted list!');
+    assert.strictEqual(combined.includes(syntheticSecret), false, 'Secret leaked in inspection limitations!');
+    console.log('13 & 14. Step 4 project_understanding instructions, omitted visibility, and secret isolation: PASS');
+  }
+
+  // 15. Regression: explicit 18-key top-level checklist, tail-section completeness contract, and trusted_paths metadata
+  {
+    const budgetedContext = makeBudgetedContext();
+    const prompt = buildEvaluationPrompt({ budgetedContext, targetRole: 'Full Stack Developer' });
+    for (const key of [
+      'project_understanding',
+      'improvement_plan',
+      'learning_recommendations',
+      'interview_preparation',
+      'resume_readiness',
+      'evaluation_confidence',
+      'limitations',
+    ]) {
+      assert(prompt.systemPrompt.includes(key), `systemPrompt missing ${key}`);
+      assert(prompt.userPrompt.includes(key), `userPrompt missing ${key}`);
+    }
+    assert(prompt.systemPrompt.includes('Required top-level keys (18):'));
+    assert(Array.isArray(prompt.metadata.trusted_paths) && prompt.metadata.trusted_paths.length > 0);
+    console.log('15. Regression (explicit 18-key checklist, tail sections, trusted_paths metadata): PASS');
+  }
+
+  // 16. Prompt deduplication & compact repair context excludes raw source blocks and secrets
+  {
+    const syntheticSecret = 'gsk_CompactRepairSecretNeverLeak123456';
+    const budgetedContext = makeBudgetedContext({
+      allFiles: [
+        'README.md',
+        'package.json',
+        'backend/index.js',
+        'frontend/src/App.jsx',
+        'docs/notes.md',
+      ],
+    });
+    const prompt = buildEvaluationPrompt({ budgetedContext, compact: true });
+    // Paths already listed in Trusted Inspected File Paths should not be duplicated under Additional Repository Paths
+    assert(prompt.userPrompt.includes('Additional Repository Paths'));
+    const addlLine = prompt.userPrompt
+      .split('\n')
+      .find((line) => line.startsWith('Additional Repository Paths'));
+    assert(addlLine);
+    assert.strictEqual(addlLine.includes('backend/index.js'), false);
+
+    const repairUser = buildCompactRepairUserContext({
+      budgetedContext,
+      aiSuppliedPaths: ['README.md', 'package.json', 'backend/index.js'],
+      repairInstruction: 'Fix missing limitations.',
+      previousCandidate: { project_name: `App ${syntheticSecret}` },
+    });
+    assert(repairUser.includes('Repair Context (compact mode'));
+    assert(repairUser.includes('Trusted Inspected File Paths'));
+    assert.strictEqual(repairUser.includes('<<<BEGIN_UNTRUSTED_REPOSITORY_DATA>>>'), false);
+    assert.strictEqual(repairUser.includes('--- FILE:'), false);
+    assert.strictEqual(repairUser.includes(syntheticSecret), false);
+    console.log('16. Prompt deduplication and compact repair context verified: PASS');
   }
 
   console.log('ALL PROMPT BUILDER TESTS PASSED');

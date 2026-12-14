@@ -632,6 +632,102 @@ function runTests() {
     console.log('12. Regression (resume_readiness evidence_paths & unverified classification): PASS');
   }
 
+  // 13. Step 4: project_understanding validation & omitted-file rejection
+  {
+    const baseEval = buildValidEvaluation();
+    const validPU = {
+      project_name: 'sample-repo',
+      project_purpose: 'REST API backend for managing user records.',
+      problem_solved: 'Handles validated user creation with controller/model separation.',
+      intended_users: 'Web application end users',
+      project_type: 'Backend REST API',
+      architecture_summary: 'Express routes delegate to controller handlers and Mongoose models.',
+      key_features: [
+        {
+          name: 'User creation endpoint',
+          status: 'implemented',
+          summary: 'Validates payload and stores user record.',
+          evidence_paths: ['backend/controllers/userController.js'],
+        },
+        {
+          name: 'Email notifications noted in README',
+          status: 'readme_only',
+          summary: 'Mentioned in README without email service code.',
+          evidence_paths: [],
+        },
+      ],
+      technologies: [
+        {
+          name: 'Express',
+          category: 'Backend Framework',
+          verified_in_code: true,
+          evidence_paths: ['backend/controllers/userController.js'],
+        },
+      ],
+      component_interactions: ['userController creates user records after validating request payload'],
+      implementation_evidence: [
+        {
+          area: 'User controller',
+          summary: 'Verified payload checks in userController.',
+          evidence_paths: ['backend/controllers/userController.js'],
+        },
+      ],
+      unverified_claims: ['README email notification feature lacks inspected code evidence.'],
+    };
+
+    const withPU = { ...clone(baseEval), project_understanding: validPU };
+    const validRes = validateEvaluationOutput(withPU, {
+      retrievedFiles,
+      aiSuppliedFiles: ['README.md', 'backend/controllers/userController.js', 'frontend/src/App.jsx'],
+      requireProjectUnderstanding: true,
+    });
+    assert.strictEqual(validRes.valid, true, JSON.stringify(validRes.errors));
+
+    // Omitted file present in retrievedFiles but NOT in aiSuppliedFiles -> rejected!
+    const withOmitted = clone(withPU);
+    withOmitted.project_understanding.implementation_evidence[0].evidence_paths = ['frontend/src/App.jsx'];
+    const omittedRes = validateEvaluationOutput(withOmitted, {
+      retrievedFiles,
+      aiSuppliedFiles: ['README.md', 'backend/controllers/userController.js'],
+      requireProjectUnderstanding: true,
+    });
+    assert.strictEqual(omittedRes.valid, false);
+    assert(omittedRes.errors.some((e) => e.code === 'OMITTED_FILE_PATH_NOT_INSPECTED'));
+
+    // Implemented feature missing evidence_paths -> rejected!
+    const missingFeaturePath = clone(withPU);
+    missingFeaturePath.project_understanding.key_features[0].evidence_paths = [];
+    const missingPathRes = validateEvaluationOutput(missingFeaturePath, { retrievedFiles });
+    assert.strictEqual(missingPathRes.valid, false);
+    assert(missingPathRes.errors.some((e) => e.code === 'MISSING_IMPLEMENTATION_EVIDENCE_PATH'));
+    console.log('13. Step 4 project_understanding & omitted-file path enforcement: PASS');
+  }
+
+  // 14 & 15. Confidence ceiling validation, AI inspection-metadata guard, and 17-key v1 compatibility
+  {
+    const overconfident = buildValidEvaluation();
+    overconfident.evaluation_confidence.level = 'high';
+    const ceilingRes = validateEvaluationOutput(overconfident, {
+      retrievedFiles,
+      maxAllowedConfidence: 'medium',
+    });
+    assert.strictEqual(ceilingRes.valid, false);
+    assert(ceilingRes.errors.some((e) => e.code === 'CONFIDENCE_EXCEEDS_MAX_ALLOWED'));
+
+    const withAiMeta = { ...buildValidEvaluation(), inspection_metrics: { total_discovered_files: 5 } };
+    const metaGuardRes = validateEvaluationOutput(withAiMeta, {
+      retrievedFiles,
+      allowBackendInspectionMetadata: false,
+    });
+    assert.strictEqual(metaGuardRes.valid, false);
+    assert(metaGuardRes.errors.some((e) => e.code === 'AI_INSPECTION_METADATA_FORBIDDEN'));
+
+    // Stored 17-key v1 record without project_understanding still validates with default options
+    const legacyV1Res = validateEvaluationOutput(buildValidEvaluation(), { retrievedFiles });
+    assert.strictEqual(legacyV1Res.valid, true);
+    console.log('14 & 15. Confidence ceiling, backend metadata guard, and 17-key v1 compatibility: PASS');
+  }
+
   console.log('ALL EVALUATION VALIDATOR TESTS PASSED');
 }
 

@@ -486,6 +486,31 @@ function adaptEvaluation(input) {
       unavailableFields.push('evaluation_confidence.evaluated_weight_coverage');
     }
 
+    if (!isPlainObject(v1Clone?.project_understanding)) {
+      unavailableFields.push('project_understanding');
+      compatibilityNotes.push(
+        'Structured project_understanding was not recorded in this earlier v1 evaluation and was not fabricated.'
+      );
+    }
+
+    const missingInspectionMeta = [];
+    for (const metaKey of [
+      'inspection_metrics',
+      'architecture_profile',
+      'inspection_completeness',
+      'confidence_assessment',
+    ]) {
+      if (!isPlainObject(v1Clone?.[metaKey])) {
+        unavailableFields.push(metaKey);
+        missingInspectionMeta.push(metaKey);
+      }
+    }
+    if (missingInspectionMeta.length > 0) {
+      compatibilityNotes.push(
+        'Repository inspection completeness metadata was not recorded in this earlier v1 evaluation and was not fabricated.'
+      );
+    }
+
     return {
       id: envelope.id,
       format: 'v1',
@@ -514,7 +539,7 @@ function adaptEvaluation(input) {
       legacy_evaluation: null,
       v1_evaluation: v1Clone,
       unavailable_fields: Array.from(new Set(unavailableFields)),
-      compatibility_notes: [],
+      compatibility_notes: compatibilityNotes,
     };
   }
 

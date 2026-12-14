@@ -39,8 +39,12 @@ const {
 
 const {
   TOP_LEVEL_KEYS,
+  AI_EXTENDED_KEYS,
+  KEY_FEATURE_STATUSES,
   EVALUATION_STATUSES,
   RESUME_VERIFICATION_STATUSES,
+  containsSecretLikeValue,
+  redactSecrets,
 } = require('../validators/evaluationValidator');
 
 const {
@@ -129,26 +133,32 @@ function formatRoleSection(resolvedRole, compact = false) {
   ].join('\n');
 }
 
-function formatExperienceSection(expCtx) {
+function formatExperienceSection(expCtx, compact = false) {
   const profile = getExperienceProfile(expCtx.experienceLevel);
+  const focusText = compact
+    ? profile.evaluationFocus.slice(0, 2).join(' ')
+    : profile.evaluationFocus.join(' ');
   const lines = [
     `Experience Level: "${expCtx.experienceLevel}" (experience_selection_source: "${expCtx.experienceSelectionSource}", provisional: ${expCtx.isProvisional}).`,
-    `Calibration focus: ${profile.evaluationFocus.join(' ')}`,
+    `Calibration focus: ${focusText}`,
     `Interviewer bar: ${profile.interviewerAssessment}`,
   ];
 
   if (profile.doNotRequire && profile.doNotRequire.length > 0) {
-    lines.push(`Do NOT require: ${profile.doNotRequire.join(' ')}`);
+    const omittedReqs = compact
+      ? profile.doNotRequire.slice(0, 3).join(' ')
+      : profile.doNotRequire.join(' ');
+    lines.push(`Do NOT require: ${omittedReqs}`);
   }
 
   if (expCtx.isProvisional) {
     lines.push(
-      `Provisional default notice: ${DEFAULT_EXPERIENCE_POLICY.provisionalLimitationNote} Disclose this provisional calibration in evaluation_context, project_assessment.experience_level_alignment, and limitations.`
+      `Provisional notice: ${DEFAULT_EXPERIENCE_POLICY.provisionalLimitationNote} Disclose this in evaluation_context, project_assessment.experience_level_alignment, and limitations.`
     );
   }
 
   lines.push(
-    'Fairness rules: Calibrate feedback expectations without giving automatic score bonuses, and NEVER infer years of experience or employment history from repository contents.'
+    'Fairness rules: Calibrate expectations without automatic score bonuses; NEVER infer years of experience or employment history.'
   );
 
   return lines.join('\n');
@@ -172,6 +182,39 @@ function buildCompactSchemaSpec(resolvedRole, expCtx) {
       verified_technologies: ['str'],
       project_category: 'str',
       architecture_summary: 'str',
+    },
+    project_understanding: {
+      project_name: 'str',
+      project_purpose: 'str',
+      problem_solved: 'str',
+      intended_users: 'str (or "Unknown / not verifiable from inspected evidence")',
+      project_type: 'str',
+      architecture_summary: 'str',
+      key_features: [
+        {
+          name: 'str',
+          status: KEY_FEATURE_STATUSES.join('|'),
+          summary: 'str',
+          evidence_paths: ['>=1 inspected path when implemented, else []'],
+        },
+      ],
+      technologies: [
+        {
+          name: 'str',
+          category: 'str',
+          verified_in_code: 'bool',
+          evidence_paths: ['>=1 inspected path when verified_in_code=true, else []'],
+        },
+      ],
+      component_interactions: ['str'],
+      implementation_evidence: [
+        {
+          area: 'str',
+          summary: 'str',
+          evidence_paths: ['>=1 inspected path'],
+        },
+      ],
+      unverified_claims: ['str'],
     },
     evaluation_context: {
       target_role: roleExample,
@@ -460,6 +503,15 @@ function buildEvaluationPrompt(input) {
 
   const sanitized = collectTrustedSanitizedPayload(budgeted, aiContext);
   const lineNumbersAvailable = Boolean(aiContext.inspection_summary?.line_numbers_available);
+  const archProfile = budgeted?.architecture_profile || aiContext?.architecture_profile || null;
+  const inspCompleteness =
+    budgeted?.inspection_completeness || aiContext?.inspection_completeness || null;
+  const confAssessment =
+    budgeted?.confidence_assessment || aiContext?.confidence_assessment || null;
+  const inspMetrics = budgeted?.inspection_metrics || aiContext?.inspection_metrics || null;
+  const maxAllowedConfidence = confAssessment?.max_allowed_confidence || null;
+  const requiredAiKeys = [...TOP_LEVEL_KEYS, ...AI_EXTENDED_KEYS];
+  const requiredAiKeyCount = requiredAiKeys.length;
 
   const systemPrompt = [
     `You are ProjectLens's senior software engineering technical interviewer and code reviewer.`,
@@ -477,11 +529,19 @@ function buildEvaluationPrompt(input) {
     `- In technical_findings, separate "confirmed_issue", "potential_risk", and "improvement_opportunity", with accurate verification_status.`,
     `- Review code quality, architecture, security boundaries, and reliability relative to role and experience level.`,
     ``,
+    `PROJECT UNDERSTANDING & EVIDENCE DISTINCTION RULES:`,
+    `- Generate "project_understanding" independently of target role from inspected repository files only (never guess purpose, users, or interactions; state "Unknown / not verifiable from inspected evidence" if unclear).`,
+    `- In project_understanding.key_features, separate status="implemented" (requires >=1 cited inspected file path) from "readme_only", "planned", or "unverified", and list unsupported README/planned claims in "unverified_claims".`,
+    `- In project_understanding.technologies, set verified_in_code=true ONLY when backed by inspected code/config file paths; otherwise false.`,
+    `- NEVER cite omitted files or unretrieved paths as evidence anywhere in the evaluation, and NEVER treat omitted files as AI-inspected.`,
+    `- Respect Max Allowed Confidence (${maxAllowedConfidence || 'none specified'}) for evaluation_confidence.level, and never confuse 10-dimension rubric coverage with repository inspection completeness.`,
+    ``,
     `SCORING & BACKEND OWNERSHIP RULES:`,
     `- Assign unquoted JSON integer scores (0-100, e.g. {"status":"evaluated","weight":8,"score":50,"score_label":"Developing"}, NEVER quoted strings or number words; null if not_verifiable/not_applicable) and matching score_label values (boundaries: 59="Developing", 60="Competent", 74="Competent", 75="Strong", 89="Strong", 90="Exceptional").`,
     `- Score scale: ${formatScoreScaleSection()}. Keep canonical "weight" exact. Do NOT alter weights.`,
     `- strengths[], weaknesses[], and resume_readiness.verified_resume_points[] MUST include non-empty evidence_paths[] citing >=1 retrieved path (cite inspected manifest/entry file for gaps; NEVER invent paths or put pathless/unverified claims in verified_resume_points — move unverified claims to resume_readiness.missing_information, or use [] if none are backed by retrieved files).`,
     `- NEVER compute aggregate metrics: return "overall_score": null and "evaluated_weight_coverage": null inside "evaluation_confidence". The backend scoring engine computes them.`,
+    `- NEVER return backend-owned inspection metadata fields ("inspection_metrics", "architecture_profile", "inspection_completeness", "confidence_assessment", "inspection_limitations").`,
     ``,
     `CANONICAL 10 EVALUATION DIMENSIONS (SUM = 100%):`,
     formatDimensionsSection(compact),
@@ -490,11 +550,13 @@ function buildEvaluationPrompt(input) {
     formatRoleSection(resolvedRole, compact),
     ``,
     `EXPERIENCE CALIBRATION:`,
-    formatExperienceSection(experienceCtx),
+    formatExperienceSection(experienceCtx, compact),
     ``,
     `MANDATORY OUTPUT CONTRACT (${VERSIONS.schemaVersion}):`,
-    `- Return ONLY a single valid JSON object (no Markdown fences/prose) containing ALL ${TOP_LEVEL_KEYS.length} top-level keys from the schema below and NO extra top-level keys.`,
-    `- COMPLETENESS & CONCISENESS: Never truncate before finishing all ${TOP_LEVEL_KEYS.length} keys. Target <=2800 output tokens total: keep descriptions/assessments to <=18 words, list up to 4 key files in files_inspected, use 1 evidence item per evaluated dimension, and limit arrays (strengths, weaknesses, technical_findings, improvement_plan, learning_recommendations, likely_questions, verified_resume_points) to 2 concise items each.`,
+    `- Return ONLY a single valid JSON object (no Markdown fences/prose) containing ALL ${requiredAiKeyCount} required top-level keys below and NO backend-owned metadata keys or extra keys.`,
+    `- Required top-level keys (${requiredAiKeyCount}): ${requiredAiKeys.join(', ')}.`,
+    `- NEVER omit tail sections: you MUST complete "improvement_plan", "learning_recommendations", "interview_preparation", "resume_readiness", "evaluation_confidence", and "limitations" before ending the JSON object.`,
+    `- COMPLETENESS & CONCISENESS: Never truncate before finishing all ${requiredAiKeyCount} keys. Target <=2600 output tokens total: keep summaries/assessments to <=14 words, list <=4 key files in files_inspected, use 1 evidence item per evaluated dimension, and limit arrays (strengths, weaknesses, technical_findings, improvement_plan, learning_recommendations, likely_questions, verified_resume_points, key_features, implementation_evidence) to 1-2 concise items each.`,
     `- evaluation_status: ${EVALUATION_STATUSES.join(', ')}.`,
     `- Schema:`,
     buildCompactSchemaSpec(resolvedRole, experienceCtx),
@@ -502,9 +564,11 @@ function buildEvaluationPrompt(input) {
 
   const repo = aiContext.repository;
   const insp = aiContext.inspection_summary || {};
-  const existingLimitations = Array.isArray(aiContext.limitations)
-    ? aiContext.limitations.map((l) => redactAllSecrets(String(l)))
-    : [];
+  const existingLimitations = [
+    ...(Array.isArray(aiContext.limitations) ? aiContext.limitations : []),
+    ...(Array.isArray(budgeted?.inspection_limitations) ? budgeted.inspection_limitations : []),
+    ...(Array.isArray(aiContext?.inspection_limitations) ? aiContext.inspection_limitations : []),
+  ].map((l) => redactSecrets(redactAllSecrets(String(l))));
 
   if (experienceCtx.isProvisional) {
     existingLimitations.push(DEFAULT_EXPERIENCE_POLICY.provisionalLimitationNote);
@@ -516,6 +580,32 @@ function buildEvaluationPrompt(input) {
   }
 
   const dedupedLimitations = Array.from(new Set(existingLimitations));
+
+  const rawOmitted = Array.isArray(budgeted?.coverage_and_limitations?.omitted_files_not_ai_inspected)
+    ? budgeted.coverage_and_limitations.omitted_files_not_ai_inspected
+    : Array.isArray(budgeted?.omitted_files)
+      ? budgeted.omitted_files
+      : [];
+  const safeOmittedPaths = [];
+  for (const item of rawOmitted) {
+    const rawPath = typeof item === 'string' ? item : item?.path;
+    const norm = normalizeRepoPath(rawPath);
+    if (
+      !norm ||
+      isSensitiveFilePath(norm) ||
+      isDependencyOrBuildPath(norm) ||
+      containsSecretLikeValue(norm) ||
+      scanTextForSecrets(norm).hasSecrets
+    ) {
+      continue;
+    }
+    safeOmittedPaths.push(norm);
+  }
+  const omittedDisplayPaths = safeOmittedPaths.slice(0, compact ? 8 : 15);
+  const alreadyListedPaths = new Set([...sanitized.trustedPaths, ...omittedDisplayPaths]);
+  const additionalFolderPaths = sanitized.safeFolderSample
+    .filter((p) => !alreadyListedPaths.has(p))
+    .slice(0, compact ? 15 : 35);
 
   const depsLines = Object.entries(sanitized.safeDeps).length
     ? Object.entries(sanitized.safeDeps)
@@ -532,34 +622,38 @@ function buildEvaluationPrompt(input) {
         .join('\n\n')
     : '(No inspectable source files were retrieved.)';
 
+  const archSummaryLines = [
+    `Architecture & Completeness Context (backend-computed; do NOT return these fields in JSON):`,
+    `- Architecture: ${archProfile?.architecture_type || 'unknown'} | Detected Layers: ${(archProfile?.detected_layers || []).join(', ') || 'None'} | Not-Applicable: ${(archProfile?.not_applicable_layers || []).join(', ') || 'None'} | Missing Evidence: ${(archProfile?.missing_evidence_layers || []).join(', ') || 'None'}`,
+    `- Inspection Completeness: ${inspCompleteness?.layer_coverage_percentage ?? 'unavailable'}% (${inspCompleteness?.status || 'unknown'}) | Counts (discovered/eligible/supplied/omitted): ${inspMetrics?.total_discovered_files ?? insp.total_files_discovered ?? '?'}/${inspMetrics?.eligible_files ?? '?'}/${sanitized.safeFiles.length}/${safeOmittedPaths.length}`,
+    `- Max Allowed Confidence Ceiling: ${maxAllowedConfidence || 'high'} (evaluation_confidence.level MUST NOT exceed this)`,
+    `- Omitted Files Due to Budget (${safeOmittedPaths.length} — NOT AI-inspected; NEVER cite as inspected evidence): ${omittedDisplayPaths.length ? omittedDisplayPaths.join(', ') + (safeOmittedPaths.length > omittedDisplayPaths.length ? ` (+${safeOmittedPaths.length - omittedDisplayPaths.length} more)` : '') : 'None'}`,
+  ];
+
   const userPrompt = [
     `Evaluate the repository below strictly using the canonical methodology and schema in the system prompt.`,
     ``,
     `Repository Metadata:`,
-    `- Name: ${redactAllSecrets(repo.full_name || repo.name || 'Unknown')}`,
-    `- Repository URL: ${redactAllSecrets(repo.repository_url || 'Unavailable')}`,
+    `- Name: ${redactAllSecrets(repo.full_name || repo.name || 'Unknown')} | URL: ${redactAllSecrets(repo.repository_url || 'Unavailable')}`,
     `- Description: ${redactAllSecrets(repo.description || 'N/A')}`,
-    `- Default Branch: ${repo.default_branch || 'Unknown'}`,
-    `- Commit SHA: ${repo.commit_sha || 'Unavailable'}`,
-    `- Primary Language: ${repo.primary_language || 'Unknown'}`,
-    `- Detected Languages: ${(repo.detected_languages || []).join(', ') || 'None detected'}`,
-    `- Inspection Status: ${insp.inspection_status || 'partial'}`,
-    `- Total Files Discovered: ${insp.total_files_discovered ?? 'null (unavailable)'}`,
-    `- Files Included in Prompt: ${sanitized.safeFiles.length}`,
-    `- Line Numbers Available: ${lineNumbersAvailable}`,
+    `- Branch: ${repo.default_branch || 'Unknown'} | Commit SHA: ${repo.commit_sha || 'Unavailable'} | Primary Language: ${repo.primary_language || 'Unknown'} | Languages: ${(repo.detected_languages || []).join(', ') || 'None'}`,
+    `- Inspection Status: ${insp.inspection_status || 'partial'} | Line Numbers Available: ${lineNumbersAvailable}`,
     ``,
-    `Trusted Inspected File Paths (ONLY these paths may be cited as evidence):`,
-    sanitized.trustedPaths.length ? sanitized.trustedPaths.join('\n') : '(None)',
+    ...archSummaryLines,
     ``,
-    `Known Inspection Limitations (must be reflected accurately):`,
+    `Trusted Inspected File Paths (ONLY cite these paths):`,
+    sanitized.trustedPaths.length
+      ? compact
+        ? sanitized.trustedPaths.join(', ')
+        : sanitized.trustedPaths.join('\n')
+      : '(None)',
+    ``,
+    `Known Inspection Limitations:`,
     dedupedLimitations.length ? dedupedLimitations.map((l) => `- ${l}`).join('\n') : '- None reported',
     ``,
     `<<<BEGIN_UNTRUSTED_REPOSITORY_DATA>>>`,
-    `Dependencies:`,
-    depsLines,
-    ``,
-    `Folder Structure Sample (${sanitized.safeFolderSample.length} paths):`,
-    sanitized.safeFolderSample.length ? sanitized.safeFolderSample.join('\n') : '(Unavailable)',
+    `Dependencies: ${depsLines}`,
+    `Additional Repository Paths (${additionalFolderPaths.length} not listed above): ${additionalFolderPaths.length ? additionalFolderPaths.join(', ') : 'None'}`,
     ``,
     `README Excerpt:`,
     sanitized.safeReadme || '(README unavailable or excluded)',
@@ -568,7 +662,7 @@ function buildEvaluationPrompt(input) {
     sourceBlocks,
     `<<<END_UNTRUSTED_REPOSITORY_DATA>>>`,
     ``,
-    `Output ONLY valid JSON matching ${VERSIONS.schemaVersion} with overall_score=null and evaluation_confidence.evaluated_weight_coverage=null.`,
+    `Output ONLY valid JSON matching ${VERSIONS.schemaVersion} containing ALL ${requiredAiKeyCount} required top-level keys (including project_understanding, improvement_plan, learning_recommendations, interview_preparation, resume_readiness, evaluation_confidence, limitations), with overall_score=null and evaluation_confidence.evaluated_weight_coverage=null.`,
   ].join('\n');
 
   const totalChars = systemPrompt.length + userPrompt.length;
@@ -594,6 +688,7 @@ function buildEvaluationPrompt(input) {
         is_provisional: experienceCtx.isProvisional,
       },
       trusted_paths_count: sanitized.trustedPaths.length,
+      trusted_paths: [...sanitized.trustedPaths],
       line_numbers_available: lineNumbersAvailable,
       compact_mode: compact,
       system_prompt_chars: systemPrompt.length,
@@ -608,6 +703,59 @@ function buildEvaluationPrompt(input) {
   };
 }
 
+/**
+ * Builds a compact repair user prompt that preserves trusted file paths, repository facts,
+ * and an optional bounded partial draft without re-transmitting raw repository file contents.
+ */
+function buildCompactRepairUserContext({
+  budgetedContext,
+  aiSuppliedPaths = [],
+  repairInstruction = '',
+  previousCandidate = null,
+} = {}) {
+  const aiContext = budgetedContext?.ai_context || {};
+  const repo = aiContext.repository || {};
+  const roleCtx = aiContext.role_context || {};
+  const confAssessment = budgetedContext?.confidence_assessment || {};
+  const lineNumbersAvailable = Boolean(aiContext.inspection_summary?.line_numbers_available);
+
+  const safeDepsList = repo.dependencies && typeof repo.dependencies === 'object'
+    ? Object.entries(repo.dependencies)
+        .slice(0, 20)
+        .map(([k, v]) => `${k}: ${v}`)
+        .join(', ')
+    : 'None detected';
+
+  const safeTrustedPaths = Array.isArray(aiSuppliedPaths)
+    ? aiSuppliedPaths.filter((p) => typeof p === 'string' && p.trim() && !isSensitiveFilePath(p))
+    : [];
+
+  let draftBlock = '';
+  if (isPlainObject(previousCandidate)) {
+    try {
+      const serialized = redactSecrets(redactAllSecrets(JSON.stringify(previousCandidate)));
+      const capped = serialized.length > 4200 ? `${serialized.slice(0, 4200)}... [truncated]` : serialized;
+      draftBlock = `\nPrevious Partial/Invalid Draft (preserve valid evidence, fix reported errors, and complete all missing sections):\n${capped}\n`;
+    } catch {
+      draftBlock = '';
+    }
+  }
+
+  return [
+    `Repair Context (compact mode — raw source files omitted to conserve TPM budget):`,
+    `- Repository: ${redactSecrets(redactAllSecrets(repo.full_name || repo.name || 'Unknown'))} | URL: ${redactSecrets(redactAllSecrets(repo.repository_url || 'Unavailable'))}`,
+    `- Branch: ${repo.default_branch || 'Unknown'} | Commit SHA: ${repo.commit_sha || 'Unavailable'} | Primary Language: ${repo.primary_language || 'Unknown'}`,
+    `- Target Role: ${roleCtx.target_role || 'ai_inferred'} | Line Numbers Available: ${lineNumbersAvailable} | Max Allowed Confidence: ${confAssessment.max_allowed_confidence || 'high'}`,
+    `- Dependencies: ${safeDepsList}`,
+    `- Trusted Inspected File Paths (ONLY cite these paths): ${safeTrustedPaths.length ? safeTrustedPaths.join(', ') : '(None)'}`,
+    draftBlock,
+    repairInstruction,
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
 module.exports = {
   buildEvaluationPrompt,
+  buildCompactRepairUserContext,
 };

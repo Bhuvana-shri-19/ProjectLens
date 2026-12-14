@@ -59,6 +59,43 @@ const TOP_LEVEL_KEYS = Object.freeze([
   'limitations',
 ]);
 
+const AI_EXTENDED_KEYS = Object.freeze(['project_understanding']);
+
+const BACKEND_INSPECTION_METADATA_KEYS = Object.freeze([
+  'inspection_metrics',
+  'architecture_profile',
+  'inspection_completeness',
+  'confidence_assessment',
+  'inspection_limitations',
+]);
+
+const PROJECT_UNDERSTANDING_KEYS = Object.freeze([
+  'project_name',
+  'project_purpose',
+  'problem_solved',
+  'intended_users',
+  'project_type',
+  'architecture_summary',
+  'key_features',
+  'technologies',
+  'component_interactions',
+  'implementation_evidence',
+  'unverified_claims',
+]);
+
+const KEY_FEATURE_STATUSES = Object.freeze([
+  'implemented',
+  'readme_only',
+  'planned',
+  'unverified',
+]);
+
+const CONFIDENCE_RANK = Object.freeze({
+  low: 1,
+  medium: 2,
+  high: 3,
+});
+
 const EVALUATION_STATUSES = Object.freeze([...INSPECTION_STATUSES]);
 
 const RESUME_VERIFICATION_STATUSES = Object.freeze([
@@ -285,6 +322,7 @@ function validateFilePath(
   {
     retrievedFilesSet = null,
     inspectedFilesSet = null,
+    aiSuppliedFilesSet = null,
     allowSensitive = false,
     requireInInspectedSet = false,
   } = {}
@@ -355,6 +393,16 @@ function validateFilePath(
     }
   }
 
+  if (aiSuppliedFilesSet && !aiSuppliedFilesSet.has(normalized)) {
+    addError(
+      errors,
+      path,
+      'OMITTED_FILE_PATH_NOT_INSPECTED',
+      `File path ${formatSafeValue(normalized)} was omitted from the AI inspection context and cannot be cited as inspected evidence.`
+    );
+    return false;
+  }
+
   return true;
 }
 
@@ -362,7 +410,7 @@ function validateEvidenceItem(
   item,
   path,
   errors,
-  { retrievedFilesSet = null, inspectedFilesSet = null, lineNumbersAvailable = true } = {}
+  { retrievedFilesSet = null, inspectedFilesSet = null, aiSuppliedFilesSet = null, lineNumbersAvailable = true } = {}
 ) {
   if (!isPlainObject(item)) {
     addError(errors, path, 'INVALID_EVIDENCE_OBJECT', 'Evidence item must be an object.');
@@ -372,6 +420,7 @@ function validateEvidenceItem(
   validateFilePath(item.file_path, `${path}.file_path`, errors, {
     retrievedFilesSet,
     inspectedFilesSet,
+    aiSuppliedFilesSet,
     requireInInspectedSet: true,
   });
 
@@ -556,7 +605,11 @@ function validateEvaluationContext(context, errors) {
   );
 }
 
-function validateRepositoryInspection(inspection, errors, { retrievedFilesSet = null } = {}) {
+function validateRepositoryInspection(
+  inspection,
+  errors,
+  { retrievedFilesSet = null, aiSuppliedFilesSet = null } = {}
+) {
   const basePath = 'repository_inspection';
   const inspectedFilesSet = new Set();
 
@@ -610,6 +663,7 @@ function validateRepositoryInspection(inspection, errors, { retrievedFilesSet = 
       if (
         validateFilePath(entry.path, `${itemPath}.path`, errors, {
           retrievedFilesSet,
+          aiSuppliedFilesSet,
           allowSensitive: false,
           requireInInspectedSet: false,
         })
@@ -737,7 +791,7 @@ function validateProjectAssessment(assessment, errors) {
 function validateDimensionsSection(
   dimensionScores,
   errors,
-  { retrievedFilesSet = null, inspectedFilesSet = null, lineNumbersAvailable = true } = {}
+  { retrievedFilesSet = null, inspectedFilesSet = null, aiSuppliedFilesSet = null, lineNumbersAvailable = true } = {}
 ) {
   const basePath = 'dimension_scores';
   let normalizedDimensions = null;
@@ -817,6 +871,7 @@ function validateDimensionsSection(
         validateEvidenceItem(item.evidence[j], `${itemPath}.evidence[${j}]`, errors, {
           retrievedFilesSet,
           inspectedFilesSet,
+          aiSuppliedFilesSet,
           lineNumbersAvailable,
         });
       }
@@ -834,7 +889,7 @@ function validateStrengthsOrWeaknesses(
   items,
   basePath,
   errors,
-  { retrievedFilesSet = null, inspectedFilesSet = null } = {}
+  { retrievedFilesSet = null, inspectedFilesSet = null, aiSuppliedFilesSet = null } = {}
 ) {
   if (!Array.isArray(items)) {
     addError(errors, basePath, 'INVALID_ARRAY', `${basePath} must be an array.`);
@@ -864,6 +919,7 @@ function validateStrengthsOrWeaknesses(
         validateFilePath(item.evidence_paths[j], `${itemPath}.evidence_paths[${j}]`, errors, {
           retrievedFilesSet,
           inspectedFilesSet,
+          aiSuppliedFilesSet,
           requireInInspectedSet: true,
         });
       }
@@ -877,7 +933,7 @@ function validateStrengthsOrWeaknesses(
 function validateTechnicalFindings(
   findings,
   errors,
-  { retrievedFilesSet = null, inspectedFilesSet = null, lineNumbersAvailable = true } = {}
+  { retrievedFilesSet = null, inspectedFilesSet = null, aiSuppliedFilesSet = null, lineNumbersAvailable = true } = {}
 ) {
   const basePath = 'technical_findings';
   if (!Array.isArray(findings)) {
@@ -912,6 +968,7 @@ function validateTechnicalFindings(
         validateEvidenceItem(finding.evidence[j], `${itemPath}.evidence[${j}]`, errors, {
           retrievedFilesSet,
           inspectedFilesSet,
+          aiSuppliedFilesSet,
           lineNumbersAvailable,
         });
       }
@@ -929,7 +986,7 @@ function validateTechnicalFindings(
   }
 }
 
-function validateImprovementPlan(plan, errors, { retrievedFilesSet = null } = {}) {
+function validateImprovementPlan(plan, errors, { retrievedFilesSet = null, aiSuppliedFilesSet = null } = {}) {
   const basePath = 'improvement_plan';
   if (!Array.isArray(plan)) {
     addError(errors, basePath, 'INVALID_ARRAY', 'improvement_plan must be an array.');
@@ -956,6 +1013,7 @@ function validateImprovementPlan(plan, errors, { retrievedFilesSet = null } = {}
       for (let j = 0; j < item.affected_files.length; j++) {
         validateFilePath(item.affected_files[j], `${itemPath}.affected_files[${j}]`, errors, {
           retrievedFilesSet,
+          aiSuppliedFilesSet,
           requireInInspectedSet: false,
         });
       }
@@ -1024,7 +1082,11 @@ function validateLearningRecommendations(recommendations, errors) {
   }
 }
 
-function validateInterviewPreparation(prep, errors, { retrievedFilesSet = null, inspectedFilesSet = null } = {}) {
+function validateInterviewPreparation(
+  prep,
+  errors,
+  { retrievedFilesSet = null, inspectedFilesSet = null, aiSuppliedFilesSet = null } = {}
+) {
   const basePath = 'interview_preparation';
   if (!isPlainObject(prep)) {
     addError(errors, basePath, 'INVALID_OBJECT', 'interview_preparation must be an object.');
@@ -1052,6 +1114,7 @@ function validateInterviewPreparation(prep, errors, { retrievedFilesSet = null, 
           validateFilePath(q.related_files[j], `${itemPath}.related_files[${j}]`, errors, {
             retrievedFilesSet,
             inspectedFilesSet,
+            aiSuppliedFilesSet,
             requireInInspectedSet: true,
           });
         }
@@ -1073,7 +1136,11 @@ function validateInterviewPreparation(prep, errors, { retrievedFilesSet = null, 
   });
 }
 
-function validateResumeReadiness(resume, errors, { retrievedFilesSet = null, inspectedFilesSet = null } = {}) {
+function validateResumeReadiness(
+  resume,
+  errors,
+  { retrievedFilesSet = null, inspectedFilesSet = null, aiSuppliedFilesSet = null } = {}
+) {
   const basePath = 'resume_readiness';
   if (!isPlainObject(resume)) {
     addError(errors, basePath, 'INVALID_OBJECT', 'resume_readiness must be an object.');
@@ -1113,6 +1180,7 @@ function validateResumeReadiness(resume, errors, { retrievedFilesSet = null, ins
           validateFilePath(point.evidence_paths[j], `${itemPath}.evidence_paths[${j}]`, errors, {
             retrievedFilesSet,
             inspectedFilesSet,
+            aiSuppliedFilesSet,
             requireInInspectedSet: true,
           });
         }
@@ -1136,14 +1204,212 @@ function validateResumeReadiness(resume, errors, { retrievedFilesSet = null, ins
   });
 }
 
-function validateEvaluationConfidence(confidence, errors, { allowComputedMetrics = false } = {}) {
+function validateProjectUnderstanding(
+  pu,
+  errors,
+  { retrievedFilesSet = null, inspectedFilesSet = null, aiSuppliedFilesSet = null } = {}
+) {
+  const basePath = 'project_understanding';
+  if (!isPlainObject(pu)) {
+    addError(errors, basePath, 'INVALID_OBJECT', 'project_understanding must be an object.');
+    return;
+  }
+
+  const allowedKeys = new Set(PROJECT_UNDERSTANDING_KEYS);
+  for (const requiredKey of PROJECT_UNDERSTANDING_KEYS) {
+    if (!(requiredKey in pu)) {
+      addError(
+        errors,
+        `${basePath}.${requiredKey}`,
+        'MISSING_REQUIRED_FIELD',
+        `Missing required field "${basePath}.${requiredKey}".`
+      );
+    }
+  }
+  for (const actualKey of Object.keys(pu)) {
+    if (!allowedKeys.has(actualKey)) {
+      addError(
+        errors,
+        `${basePath}.${actualKey}`,
+        'UNEXPECTED_PROJECT_UNDERSTANDING_FIELD',
+        `Unexpected field "${basePath}.${actualKey}" is not part of project_understanding.`
+      );
+    }
+  }
+
+  for (const strKey of [
+    'project_name',
+    'project_purpose',
+    'problem_solved',
+    'intended_users',
+    'project_type',
+    'architecture_summary',
+  ]) {
+    if (strKey in pu) {
+      validateNonEmptyString(pu[strKey], `${basePath}.${strKey}`, errors, strKey);
+    }
+  }
+
+  const pathOpts = { retrievedFilesSet, inspectedFilesSet, aiSuppliedFilesSet };
+
+  if ('key_features' in pu) {
+    if (!Array.isArray(pu.key_features)) {
+      addError(errors, `${basePath}.key_features`, 'INVALID_ARRAY', 'project_understanding.key_features must be an array.');
+    } else {
+      pu.key_features.forEach((item, idx) => {
+        const itemPath = `${basePath}.key_features[${idx}]`;
+        if (!isPlainObject(item)) {
+          addError(errors, itemPath, 'INVALID_OBJECT', `${itemPath} must be an object.`);
+          return;
+        }
+        validateNonEmptyString(item.name, `${itemPath}.name`, errors, 'feature name');
+        const validStatus = validateEnum(
+          item.status,
+          KEY_FEATURE_STATUSES,
+          `${itemPath}.status`,
+          errors,
+          'feature status'
+        );
+        validateNonEmptyString(item.summary, `${itemPath}.summary`, errors, 'feature summary');
+        if (!Array.isArray(item.evidence_paths)) {
+          addError(
+            errors,
+            `${itemPath}.evidence_paths`,
+            'INVALID_ARRAY',
+            `${itemPath}.evidence_paths must be an array of file paths.`
+          );
+        } else {
+          if (validStatus && item.status === 'implemented' && item.evidence_paths.length === 0) {
+            addError(
+              errors,
+              `${itemPath}.evidence_paths`,
+              'MISSING_IMPLEMENTATION_EVIDENCE_PATH',
+              `Implemented feature "${item.name || idx}" must cite at least one inspected evidence file path.`
+            );
+          }
+          item.evidence_paths.forEach((ep, epIdx) => {
+            validateFilePath(ep, `${itemPath}.evidence_paths[${epIdx}]`, errors, pathOpts);
+          });
+        }
+      });
+    }
+  }
+
+  if ('technologies' in pu) {
+    if (!Array.isArray(pu.technologies)) {
+      addError(errors, `${basePath}.technologies`, 'INVALID_ARRAY', 'project_understanding.technologies must be an array.');
+    } else {
+      pu.technologies.forEach((item, idx) => {
+        const itemPath = `${basePath}.technologies[${idx}]`;
+        if (!isPlainObject(item)) {
+          addError(errors, itemPath, 'INVALID_OBJECT', `${itemPath} must be an object.`);
+          return;
+        }
+        validateNonEmptyString(item.name, `${itemPath}.name`, errors, 'technology name');
+        validateNonEmptyString(item.category, `${itemPath}.category`, errors, 'technology category');
+        if (typeof item.verified_in_code !== 'boolean') {
+          addError(
+            errors,
+            `${itemPath}.verified_in_code`,
+            'INVALID_BOOLEAN',
+            `${itemPath}.verified_in_code must be a boolean.`
+          );
+        }
+        if (!Array.isArray(item.evidence_paths)) {
+          addError(
+            errors,
+            `${itemPath}.evidence_paths`,
+            'INVALID_ARRAY',
+            `${itemPath}.evidence_paths must be an array of file paths.`
+          );
+        } else {
+          if (item.verified_in_code === true && item.evidence_paths.length === 0) {
+            addError(
+              errors,
+              `${itemPath}.evidence_paths`,
+              'MISSING_TECHNOLOGY_EVIDENCE_PATH',
+              `Verified technology "${item.name || idx}" must cite at least one inspected evidence file path.`
+            );
+          }
+          item.evidence_paths.forEach((ep, epIdx) => {
+            validateFilePath(ep, `${itemPath}.evidence_paths[${epIdx}]`, errors, pathOpts);
+          });
+        }
+      });
+    }
+  }
+
+  if ('component_interactions' in pu) {
+    validateStringArray(pu.component_interactions, `${basePath}.component_interactions`, errors, {
+      itemLabel: 'component interaction',
+    });
+  }
+
+  if ('implementation_evidence' in pu) {
+    if (!Array.isArray(pu.implementation_evidence)) {
+      addError(
+        errors,
+        `${basePath}.implementation_evidence`,
+        'INVALID_ARRAY',
+        'project_understanding.implementation_evidence must be an array.'
+      );
+    } else {
+      pu.implementation_evidence.forEach((item, idx) => {
+        const itemPath = `${basePath}.implementation_evidence[${idx}]`;
+        if (!isPlainObject(item)) {
+          addError(errors, itemPath, 'INVALID_OBJECT', `${itemPath} must be an object.`);
+          return;
+        }
+        validateNonEmptyString(item.area, `${itemPath}.area`, errors, 'implementation area');
+        validateNonEmptyString(item.summary, `${itemPath}.summary`, errors, 'implementation summary');
+        if (!Array.isArray(item.evidence_paths) || item.evidence_paths.length === 0) {
+          addError(
+            errors,
+            `${itemPath}.evidence_paths`,
+            'MISSING_IMPLEMENTATION_EVIDENCE_PATH',
+            `${itemPath}.evidence_paths must contain at least one inspected evidence file path.`
+          );
+        } else {
+          item.evidence_paths.forEach((ep, epIdx) => {
+            validateFilePath(ep, `${itemPath}.evidence_paths[${epIdx}]`, errors, pathOpts);
+          });
+        }
+      });
+    }
+  }
+
+  if ('unverified_claims' in pu) {
+    validateStringArray(pu.unverified_claims, `${basePath}.unverified_claims`, errors, {
+      itemLabel: 'unverified claim',
+    });
+  }
+}
+
+function validateEvaluationConfidence(
+  confidence,
+  errors,
+  { allowComputedMetrics = false, maxAllowedConfidence = null } = {}
+) {
   const basePath = 'evaluation_confidence';
   if (!isPlainObject(confidence)) {
     addError(errors, basePath, 'INVALID_OBJECT', 'evaluation_confidence must be an object.');
     return;
   }
 
-  validateEnum(confidence.level, CONFIDENCE_LEVELS, `${basePath}.level`, errors, 'level');
+  const levelValid = validateEnum(confidence.level, CONFIDENCE_LEVELS, `${basePath}.level`, errors, 'level');
+  if (
+    levelValid &&
+    maxAllowedConfidence &&
+    CONFIDENCE_RANK[maxAllowedConfidence] &&
+    CONFIDENCE_RANK[confidence.level] > CONFIDENCE_RANK[maxAllowedConfidence]
+  ) {
+    addError(
+      errors,
+      `${basePath}.level`,
+      'CONFIDENCE_EXCEEDS_MAX_ALLOWED',
+      `evaluation_confidence.level "${confidence.level}" exceeds maximum allowed confidence "${maxAllowedConfidence}" based on repository inspection completeness.`
+    );
+  }
 
   if (!('evaluated_weight_coverage' in confidence)) {
     addError(
@@ -1203,8 +1469,12 @@ function validateEvaluationConfidence(confidence, errors, { allowComputedMetrics
 function validateEvaluationOutput(evaluation, options = {}) {
   const {
     retrievedFiles = null,
+    aiSuppliedFiles = null,
     lineNumbersAvailable = true,
     allowComputedMetrics = false,
+    requireProjectUnderstanding = false,
+    allowBackendInspectionMetadata = true,
+    maxAllowedConfidence = null,
   } = options || {};
 
   const errors = [];
@@ -1232,7 +1502,10 @@ function validateEvaluationOutput(evaluation, options = {}) {
   checkUnsafeKeysAndSecrets(evaluation, '$', errors);
 
   // Check required and unexpected top-level keys
-  const allowedTopLevelSet = new Set(TOP_LEVEL_KEYS);
+  const allowedBaseTopLevelSet = new Set(TOP_LEVEL_KEYS);
+  const aiExtendedSet = new Set(AI_EXTENDED_KEYS);
+  const backendMetadataSet = new Set(BACKEND_INSPECTION_METADATA_KEYS);
+
   for (const requiredKey of TOP_LEVEL_KEYS) {
     if (!(requiredKey in evaluation)) {
       addError(
@@ -1244,15 +1517,36 @@ function validateEvaluationOutput(evaluation, options = {}) {
     }
   }
 
+  if (requireProjectUnderstanding && !('project_understanding' in evaluation)) {
+    addError(
+      errors,
+      'project_understanding',
+      'MISSING_TOP_LEVEL_FIELD',
+      'Missing required top-level field "project_understanding".'
+    );
+  }
+
   for (const actualKey of Object.keys(evaluation)) {
-    if (!allowedTopLevelSet.has(actualKey)) {
-      addError(
-        errors,
-        actualKey,
-        'UNEXPECTED_TOP_LEVEL_FIELD',
-        `Unexpected top-level field "${actualKey}" is not part of ${VERSIONS.schemaVersion}.`
-      );
+    if (allowedBaseTopLevelSet.has(actualKey) || aiExtendedSet.has(actualKey)) {
+      continue;
     }
+    if (backendMetadataSet.has(actualKey)) {
+      if (!allowBackendInspectionMetadata) {
+        addError(
+          errors,
+          actualKey,
+          'AI_INSPECTION_METADATA_FORBIDDEN',
+          `Field "${actualKey}" is computed by the backend inspection engine and must not be returned by AI.`
+        );
+      }
+      continue;
+    }
+    addError(
+      errors,
+      actualKey,
+      'UNEXPECTED_TOP_LEVEL_FIELD',
+      `Unexpected top-level field "${actualKey}" is not part of ${VERSIONS.schemaVersion}.`
+    );
   }
 
   // Validate schema_version & evaluation_status
@@ -1303,6 +1597,9 @@ function validateEvaluationOutput(evaluation, options = {}) {
   const retrievedFilesSet = retrievedFiles
     ? new Set(Array.from(retrievedFiles).map(normalizePath))
     : null;
+  const aiSuppliedFilesSet = aiSuppliedFiles
+    ? new Set(Array.from(aiSuppliedFiles).map(normalizePath))
+    : null;
 
   // Validate sections
   if ('project' in evaluation) {
@@ -1317,6 +1614,7 @@ function validateEvaluationOutput(evaluation, options = {}) {
   if ('repository_inspection' in evaluation) {
     inspectedFilesSet = validateRepositoryInspection(evaluation.repository_inspection, errors, {
       retrievedFilesSet,
+      aiSuppliedFilesSet,
     });
   }
 
@@ -1329,6 +1627,7 @@ function validateEvaluationOutput(evaluation, options = {}) {
     normalizedDimensions = validateDimensionsSection(evaluation.dimension_scores, errors, {
       retrievedFilesSet,
       inspectedFilesSet,
+      aiSuppliedFilesSet,
       lineNumbersAvailable,
     });
   }
@@ -1337,6 +1636,7 @@ function validateEvaluationOutput(evaluation, options = {}) {
     validateStrengthsOrWeaknesses(evaluation.strengths, 'strengths', errors, {
       retrievedFilesSet,
       inspectedFilesSet,
+      aiSuppliedFilesSet,
     });
   }
 
@@ -1344,6 +1644,7 @@ function validateEvaluationOutput(evaluation, options = {}) {
     validateStrengthsOrWeaknesses(evaluation.weaknesses, 'weaknesses', errors, {
       retrievedFilesSet,
       inspectedFilesSet,
+      aiSuppliedFilesSet,
     });
   }
 
@@ -1351,12 +1652,16 @@ function validateEvaluationOutput(evaluation, options = {}) {
     validateTechnicalFindings(evaluation.technical_findings, errors, {
       retrievedFilesSet,
       inspectedFilesSet,
+      aiSuppliedFilesSet,
       lineNumbersAvailable,
     });
   }
 
   if ('improvement_plan' in evaluation) {
-    validateImprovementPlan(evaluation.improvement_plan, errors, { retrievedFilesSet });
+    validateImprovementPlan(evaluation.improvement_plan, errors, {
+      retrievedFilesSet,
+      aiSuppliedFilesSet,
+    });
   }
 
   if ('learning_recommendations' in evaluation) {
@@ -1367,6 +1672,7 @@ function validateEvaluationOutput(evaluation, options = {}) {
     validateInterviewPreparation(evaluation.interview_preparation, errors, {
       retrievedFilesSet,
       inspectedFilesSet,
+      aiSuppliedFilesSet,
     });
   }
 
@@ -1374,12 +1680,22 @@ function validateEvaluationOutput(evaluation, options = {}) {
     validateResumeReadiness(evaluation.resume_readiness, errors, {
       retrievedFilesSet,
       inspectedFilesSet,
+      aiSuppliedFilesSet,
+    });
+  }
+
+  if ('project_understanding' in evaluation) {
+    validateProjectUnderstanding(evaluation.project_understanding, errors, {
+      retrievedFilesSet,
+      inspectedFilesSet,
+      aiSuppliedFilesSet,
     });
   }
 
   if ('evaluation_confidence' in evaluation) {
     validateEvaluationConfidence(evaluation.evaluation_confidence, errors, {
       allowComputedMetrics,
+      maxAllowedConfidence,
     });
   }
 
@@ -1387,6 +1703,29 @@ function validateEvaluationOutput(evaluation, options = {}) {
     validateStringArray(evaluation.limitations, 'limitations', errors, {
       itemLabel: 'limitation',
     });
+  }
+
+  if (allowBackendInspectionMetadata) {
+    for (const metaObjKey of [
+      'inspection_metrics',
+      'architecture_profile',
+      'inspection_completeness',
+      'confidence_assessment',
+    ]) {
+      if (metaObjKey in evaluation && evaluation[metaObjKey] !== null && !isPlainObject(evaluation[metaObjKey])) {
+        addError(
+          errors,
+          metaObjKey,
+          'INVALID_OBJECT',
+          `${metaObjKey} must be an object or null.`
+        );
+      }
+    }
+    if ('inspection_limitations' in evaluation && evaluation.inspection_limitations !== null) {
+      validateStringArray(evaluation.inspection_limitations, 'inspection_limitations', errors, {
+        itemLabel: 'inspection limitation',
+      });
+    }
   }
 
   return {
@@ -1426,12 +1765,18 @@ function assertValidEvaluationOutput(evaluation, options = {}) {
 
 module.exports = {
   TOP_LEVEL_KEYS,
+  AI_EXTENDED_KEYS,
+  BACKEND_INSPECTION_METADATA_KEYS,
+  PROJECT_UNDERSTANDING_KEYS,
+  KEY_FEATURE_STATUSES,
+  CONFIDENCE_RANK,
   EVALUATION_STATUSES,
   RESUME_VERIFICATION_STATUSES,
   MIN_OBSERVATION_LENGTH,
   containsSecretLikeValue,
   redactSecrets,
   validateEvidenceItem,
+  validateProjectUnderstanding,
   validateEvaluationOutput,
   assertValidEvaluationOutput,
 };

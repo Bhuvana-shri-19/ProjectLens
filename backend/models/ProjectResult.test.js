@@ -186,6 +186,41 @@ function runTests() {
     console.log('6. Existing indexes preserved: PASS');
   }
 
+  // 7. Task 3: optional history summary fields validate cleanly and stay null on old records
+  {
+    const summaryDoc = new ProjectResult({
+      userId,
+      projectName: 'enriched-v1-repo',
+      githubUrl: 'https://github.com/example-org/enriched-v1-repo',
+      evaluation: { schema_version: VERSIONS.schemaVersion, overall_score: 79 },
+      overallScore: 79,
+      projectType: 'Full-stack web application',
+      architectureType: 'multi_area',
+      inspectionCompleteness: {
+        status: 'partial',
+        layer_coverage_percentage: 100,
+        eligible_file_coverage_percentage: 42.5,
+      },
+      confidenceLevel: 'medium',
+      evaluationStatus: 'completed',
+    });
+    assert.strictEqual(summaryDoc.validateSync(), undefined);
+    assert.strictEqual(summaryDoc.architectureType, 'multi_area');
+    assert.strictEqual(summaryDoc.confidenceLevel, 'medium');
+    assert.strictEqual(summaryDoc.evaluationStatus, 'completed');
+
+    const badSummary = new ProjectResult({
+      userId,
+      projectName: 'bad-arch',
+      githubUrl: 'https://github.com/example-org/bad-arch',
+      evaluation: {},
+      architectureType: 'imaginary_arch',
+    });
+    const err = badSummary.validateSync();
+    assert(err && err.errors.architectureType);
+    console.log('7. Task 3 optional history summary fields validated cleanly: PASS');
+  }
+
   console.log('ALL PROJECT RESULT MODEL TESTS PASSED');
 }
 
